@@ -239,10 +239,8 @@ name = "cloaked_req_native"
 version = "0.8.2"
 dependencies = [
  "bytes",
- "cookie",
  "futures-util",
  "lru",
- "psl",
  "rustler",
  "serde_json",
  "tokio",
@@ -2057,6 +2055,7 @@ dependencies = [
  "lru",
  "percent-encoding",
  "pin-project-lite",
+ "psl",
  "socket2",
  "sync_wrapper",
  "tokio",

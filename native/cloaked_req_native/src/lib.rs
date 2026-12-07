@@ -9,7 +9,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use cookie::Cookie;
 use error::NativeError;
 use futures_util::future::{AbortHandle, Abortable};
 use futures_util::{FutureExt, StreamExt};
@@ -19,9 +18,9 @@ use response::{NativeResponseMeta, RawHeaderValue};
 use rustler::types::binary::{Binary, NewBinary};
 use rustler::{Encoder, Env, LocalPid, Monitor, OwnedEnv, ResourceArc, Term};
 use serde_json::{Value, json};
-use wreq::cookie::{CookieStore, Cookies, Jar};
+use wreq::cookie::Jar;
 use wreq::header::{HeaderMap, HeaderName, HeaderValue, OrigHeaderMap};
-use wreq::{Client, Method, Proxy, Uri, Version};
+use wreq::{Client, Method, Proxy};
 use wreq_util::Profile;
 
 rustler::atoms! {
@@ -53,30 +52,16 @@ static CLIENT_CACHE: LazyLock<Mutex<LruCache<ClientKey, Client>>> = LazyLock::ne
 
 /// Opaque cookie jar resource held by the BEAM.
 ///
-/// Wraps wreq's `Jar` (RFC 6265-compliant cookie store). The jar is
-/// automatically dropped when the Elixir term is garbage collected.
+/// Wraps wreq's `Jar` (RFC 6265-compliant cookie store). Its `cookies-psl`
+/// feature drops a cookie whose `Domain` is a public suffix (e.g. "com",
+/// "co.uk", "github.io"), unless the suffix is the request host, such as
+/// `localhost`: RFC 6265 section 5.3 step 5 then makes the cookie host-only.
+/// The jar is automatically dropped when the Elixir term is garbage collected.
 struct CookieJarResource {
-    store: Arc<PublicSuffixGuard>,
+    store: Arc<Jar>,
 }
 
 impl rustler::Resource for CookieJarResource {}
-
-/// Adds the one check `Jar` lacks, the public suffix check in `cookie_for_jar`.
-struct PublicSuffixGuard(Jar);
-
-impl CookieStore for PublicSuffixGuard {
-    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
-        for header in cookie_headers {
-            if let Some(cookie) = cookie_for_jar(header.as_bytes(), uri.host()) {
-                self.0.add(cookie, uri);
-            }
-        }
-    }
-
-    fn cookies(&self, uri: &Uri, version: Version) -> Cookies {
-        self.0.cookies(uri, version)
-    }
-}
 
 /// Opaque HTTP client resource held by the BEAM.
 ///
@@ -210,7 +195,7 @@ fn build_proxy(proxy_config: &NativeProxyConfig) -> Result<Proxy, NativeError> {
 #[rustler::nif]
 fn nif_create_cookie_jar() -> ResourceArc<CookieJarResource> {
     ResourceArc::new(CookieJarResource {
-        store: Arc::new(PublicSuffixGuard(Jar::default())),
+        store: Arc::new(Jar::default()),
     })
 }
 
@@ -513,26 +498,6 @@ fn transport_error_kind(error: &wreq::Error) -> Option<&'static str> {
     None
 }
 
-/// Parses a `set-cookie` header with the parser the jar uses, so the check
-/// sees the Domain the jar stores. A Domain that is a public suffix (e.g.
-/// "com", "co.uk", "github.io") drops the cookie, unless it equals the request
-/// host, such as `localhost`: RFC 6265 section 5.3 step 5 then makes the
-/// cookie host-only. The jar rejects a Domain that does not match the host.
-fn cookie_for_jar<'a>(header: &'a [u8], host: Option<&str>) -> Option<Cookie<'a>> {
-    let mut cookie = Cookie::parse(std::str::from_utf8(header).ok()?).ok()?;
-
-    if let Some(domain) = cookie.domain().map(str::to_lowercase)
-        && psl::domain(domain.as_bytes()).is_none()
-    {
-        if !host.is_some_and(|host| host.eq_ignore_ascii_case(&domain)) {
-            return None;
-        }
-        cookie.unset_domain();
-    }
-
-    Some(cookie)
-}
-
 fn on_load(env: Env, _info: Term) -> bool {
     env.register::<CookieJarResource>().is_ok()
         && env.register::<RequestCancellationResource>().is_ok()
@@ -550,6 +515,8 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration as StdDuration;
+    use wreq::Uri;
+    use wreq::cookie::CookieStore;
 
     fn spawn_test_server(
         response_bytes: Vec<u8>,
@@ -1087,45 +1054,56 @@ mod tests {
 
     // --- Cookie domain safety tests ---
 
+    /// Stores one `set-cookie` header from `uri` as a response does, and returns
+    /// the `Domain` of each cookie the jar kept, `None` for a host-only cookie.
+    fn jar_domains(header: &[u8], uri: &str) -> Vec<Option<String>> {
+        let jar = Jar::default();
+        let header = HeaderValue::from_bytes(header).expect("valid header value");
+        let uri = uri.parse::<Uri>().expect("valid URI");
+        jar.set_cookies(&mut std::iter::once(&header), &uri);
+        jar.get_all()
+            .map(|cookie| cookie.domain().map(str::to_owned))
+            .collect()
+    }
+
     #[test]
     fn psl_rejects_public_suffix_domain() {
-        let host = Some("www.example.com");
-        assert!(cookie_for_jar(b"evil=1; Domain=com", host).is_none());
-        assert!(cookie_for_jar(b"evil=1; Domain=CO.UK", host).is_none());
-        assert!(cookie_for_jar(b"evil=1; Domain=.github.io", host).is_none());
+        assert!(jar_domains(b"evil=1; Domain=com", "https://www.example.com/").is_empty());
+        assert!(jar_domains(b"evil=1; Domain=CO.UK", "https://www.example.co.uk/").is_empty());
+        assert!(jar_domains(b"evil=1; Domain=.github.io", "https://x.github.io/").is_empty());
     }
 
     #[test]
     fn psl_checks_the_last_domain_attribute_the_jar_stores() {
-        let host = Some("www.example.com");
-        assert!(cookie_for_jar(b"evil=1; Domain=example.com; Domain=com", host).is_none());
+        let uri = "https://www.example.com/";
+        assert!(jar_domains(b"evil=1; Domain=example.com; Domain=com", uri).is_empty());
     }
 
     #[test]
     fn psl_accepts_registrable_domain() {
-        let host = Some("www.example.com");
-        let cookie = cookie_for_jar(b"x=1; Domain=.Example.co.uk", host).expect("kept");
-        assert_eq!(cookie.domain(), Some("Example.co.uk"));
-        assert!(cookie_for_jar(b"x=1; Domain=example.com", host).is_some());
+        let domains = jar_domains(b"x=1; Domain=.Example.co.uk", "https://www.example.co.uk/");
+        assert_eq!(domains, [Some("example.co.uk".to_owned())]);
+        let domains = jar_domains(b"x=1; Domain=example.com", "https://www.example.com/");
+        assert_eq!(domains, [Some("example.com".to_owned())]);
     }
 
     #[test]
     fn psl_keeps_public_suffix_domain_equal_to_host_as_host_only() {
-        let cookie = cookie_for_jar(b"sid=1; Domain=localhost", Some("localhost")).expect("kept");
-        assert_eq!(cookie.domain(), None);
-        let cookie = cookie_for_jar(b"sid=1; Domain=.Intranet", Some("intranet")).expect("kept");
-        assert_eq!(cookie.domain(), None);
-        assert!(cookie_for_jar(b"sid=1; Domain=localhost", Some("intranet")).is_none());
+        let domains = jar_domains(b"sid=1; Domain=localhost", "http://localhost/");
+        assert_eq!(domains, [None]);
+        let domains = jar_domains(b"sid=1; Domain=.Intranet", "http://intranet/");
+        assert_eq!(domains, [None]);
+        assert!(jar_domains(b"sid=1; Domain=localhost", "http://intranet/").is_empty());
     }
 
     #[test]
     fn psl_accepts_host_only_cookie() {
-        assert!(cookie_for_jar(b"session=abc; Path=/", Some("com")).is_some());
+        assert_eq!(jar_domains(b"session=abc; Path=/", "https://com/"), [None]);
     }
 
     #[test]
     fn psl_rejects_non_utf8_header() {
-        assert!(cookie_for_jar(&[0xff, 0xfe], Some("example.com")).is_none());
+        assert!(jar_domains(&[0xff, 0xfe], "https://example.com/").is_empty());
     }
 
     #[test]

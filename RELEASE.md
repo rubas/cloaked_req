@@ -26,7 +26,7 @@ description: |
 
 - Bump [mix.exs](mix.exs) `@version` only when that merge should create a release.
 - Update [CHANGELOG.md](CHANGELOG.md) in the same PR.
-- Set `version` in [native/cloaked_req_native/Cargo.toml](native/cloaked_req_native/Cargo.toml) to the new `@version`.
+- Set `version` in [native/cloaked_req_native/Cargo.toml](native/cloaked_req_native/Cargo.toml) to the new `@version`, and update [native/cloaked_req_native/Cargo.lock](native/cloaked_req_native/Cargo.lock) (for example with `cargo update --offline -p cloaked_req_native --manifest-path native/cloaked_req_native/Cargo.toml`). CI checks both with `--locked`.
 - Keep [README.md](README.md) current: the install snippet's `~> X.Y` constraint must cover `@version`, and when `wreq-util` is bumped, refresh the version reference and the impersonation-profile list against the new `Profile` enum.
 - A version that already has a tag gets no new tag and no GitHub release.
 
@@ -35,13 +35,13 @@ description: |
 After the version-bump PR is merged to `main`:
 
 1. `.github/workflows/release.yml` reads the `mix.exs` version and looks for the tag `vX.Y.Z`.
-2. If the tag exists, the workflow stops. If the `version` in `native/cloaked_req_native/Cargo.toml` differs from `@version`, the workflow fails.
+2. If the tag exists, the workflow stops.
 3. The workflow builds the precompiled NIF archives. A build fails when its NIF needs a symbol that no library defines, because the BEAM could not load it.
 4. When all builds pass, the workflow creates the tag and publishes the GitHub release for `vX.Y.Z`.
 5. The workflow stops there. It does not touch `checksum-Elixir.CloakedReq.Native.exs`.
 
 A failed build leaves no tag, so the version stays free. When the cause was outside the code, re-run the failed jobs.
-After a fix in the code, the next push to `main` that changes `mix.exs`, `native/cloaked_req_native/Cargo.toml`, or `native/cloaked_req_native/Cargo.lock` releases the same version.
+After a fix in the code, the next push to `main` that changes `mix.exs` releases the same version.
 
 `main` is a protected branch. It needs signed commits and a pull request. A
 workflow cannot push to it. Thus you refresh the checksum file by hand, with a

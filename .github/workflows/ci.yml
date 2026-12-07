@@ -37,6 +37,16 @@ jobs:
           key: rust-test-${{ hashFiles('native/cloaked_req_native/Cargo.lock') }}
           restore-keys: rust-test-
 
+      - name: Crate version matches mix.exs
+        shell: bash
+        run: |
+          MIX_VERSION="$(sed -n 's/^  @version "\([^"]*\)"$/\1/p' mix.exs | head -n1)"
+          CRATE_VERSION="$(sed -n '/^\[package\]$/,/^\[/s/^version = "\([^"]*\)"$/\1/p' native/cloaked_req_native/Cargo.toml)"
+          if [ -z "$MIX_VERSION" ] || [ "$CRATE_VERSION" != "$MIX_VERSION" ]; then
+            echo "::error::native/cloaked_req_native/Cargo.toml has [package] version '$CRATE_VERSION', but mix.exs has @version '$MIX_VERSION'. Set both to the same version."
+            exit 1
+          fi
+
       - name: Rust formatting
         run: cargo fmt --check --manifest-path native/cloaked_req_native/Cargo.toml
 

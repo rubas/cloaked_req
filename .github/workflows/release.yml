@@ -7,8 +7,6 @@ on:
     paths:
       - mix.exs
       - checksum-Elixir.CloakedReq.Native.exs
-      - native/cloaked_req_native/Cargo.toml
-      - native/cloaked_req_native/Cargo.lock
   workflow_dispatch:
     inputs:
       tag:
@@ -83,13 +81,6 @@ jobs:
               fi
             else
               SHOULD_RELEASE=true
-
-              # The crate carries its own version, which the release PR moves with @version.
-              CRATE_VERSION="$(sed -n '/^\[package\]$/,/^\[/s/^version = "\([^"]*\)"$/\1/p' native/cloaked_req_native/Cargo.toml)"
-              if [ "$CRATE_VERSION" != "$VERSION" ]; then
-                echo "::error::native/cloaked_req_native/Cargo.toml has [package] version '$CRATE_VERSION', but mix.exs has @version '$VERSION'. Set both to the same version."
-                exit 1
-              fi
             fi
           fi
 

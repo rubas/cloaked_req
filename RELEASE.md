@@ -35,7 +35,7 @@ description: |
 After the version-bump PR is merged to `main`:
 
 1. `.github/workflows/release.yml` reads the `mix.exs` version and looks for the tag `vX.Y.Z`.
-2. If the tag exists, the workflow stops.
+2. If the tag exists, the workflow stops. If the `version` in `native/cloaked_req_native/Cargo.toml` differs from `@version`, the workflow fails.
 3. The workflow builds the precompiled NIF archives. A build fails when its NIF needs a symbol that no library defines, because the BEAM could not load it.
 4. When all builds pass, the workflow creates the tag and publishes the GitHub release for `vX.Y.Z`.
 5. The workflow stops there. It does not touch `checksum-Elixir.CloakedReq.Native.exs`.

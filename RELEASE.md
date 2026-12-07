@@ -26,7 +26,7 @@ description: |
 
 - Bump [mix.exs](mix.exs) `@version` only when that merge should create a release.
 - Update [CHANGELOG.md](CHANGELOG.md) in the same PR.
-- Set `version` in [native/cloaked_req_native/Cargo.toml](native/cloaked_req_native/Cargo.toml) to the new `@version`.
+- Set `version` in [native/cloaked_req_native/Cargo.toml](native/cloaked_req_native/Cargo.toml) to the new `@version`, and update [native/cloaked_req_native/Cargo.lock](native/cloaked_req_native/Cargo.lock) (for example with `cargo update --offline -p cloaked_req_native --manifest-path native/cloaked_req_native/Cargo.toml`). CI checks both with `--locked`.
 - Keep [README.md](README.md) current: the install snippet's `~> X.Y` constraint must cover `@version`, and when `wreq-util` is bumped, refresh the version reference and the impersonation-profile list against the new `Profile` enum.
 - A version that already has a tag gets no new tag and no GitHub release.
 

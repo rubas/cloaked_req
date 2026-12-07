@@ -150,7 +150,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           CARGO_PROFILE_RELEASE_STRIP: "true"
-        run: cargo build --release --target "$TARGET"
+        run: cargo build --release --locked --target "$TARGET"
 
       # The BEAM binds every symbol of a NIF when it loads it, and only the enif_* functions come from
       # the BEAM. Any other symbol that no library of the NIF defines fails the load. ldd -r binds the

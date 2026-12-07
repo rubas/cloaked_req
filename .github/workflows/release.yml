@@ -7,6 +7,8 @@ on:
     paths:
       - mix.exs
       - checksum-Elixir.CloakedReq.Native.exs
+      - native/cloaked_req_native/Cargo.toml
+      - native/cloaked_req_native/Cargo.lock
   workflow_dispatch:
     inputs:
       tag:

@@ -41,7 +41,7 @@ After the version-bump PR is merged to `main`:
 5. The workflow stops there. It does not touch `checksum-Elixir.CloakedReq.Native.exs`.
 
 A failed build leaves no tag, so the version stays free. When the cause was outside the code, re-run the failed jobs.
-After a fix in the code, the next push to `main` that changes `mix.exs` releases the same version.
+After a fix in the code, the next push to `main` that changes `mix.exs`, `native/cloaked_req_native/Cargo.toml`, or `native/cloaked_req_native/Cargo.lock` releases the same version.
 
 `main` is a protected branch. It needs signed commits and a pull request. A
 workflow cannot push to it. Thus you refresh the checksum file by hand, with a

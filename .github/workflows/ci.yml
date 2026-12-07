@@ -41,10 +41,10 @@ jobs:
         run: cargo fmt --check --manifest-path native/cloaked_req_native/Cargo.toml
 
       - name: Clippy
-        run: cargo clippy --manifest-path native/cloaked_req_native/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path native/cloaked_req_native/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust tests
-        run: cargo test --manifest-path native/cloaked_req_native/Cargo.toml
+        run: cargo test --locked --manifest-path native/cloaked_req_native/Cargo.toml
 
   zizmor:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository

@@ -324,10 +324,11 @@ jobs:
       - name: Install dependencies
         run: mix deps.get
 
-      # The compile downloads the precompiled NIF of this runner and checks it against the checksum
-      # file, as a consumer's build does.
-      - name: Load the precompiled NIF
-        run: mix run --no-start -e 'Code.ensure_loaded!(CloakedReq.Native)'
+      - name: Test the downloaded NIF against local HTTP servers
+        env:
+          CLOAKED_REQ_BUILD: "false"
+          RUSTLER_PRECOMPILED_FORCE_BUILD_ALL: "false"
+        run: mix test test/cloaked_req_e2e_test.exs --warnings-as-errors
 
       # With no Hex credential in the job, Hex publishes through the workload identity. A failed upload
       # of the docs still exits 0, so the step reads the log. Hex refuses a second upload of a version

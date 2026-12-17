@@ -77,7 +77,7 @@ version that has its tag, starts the `Publish to Hex` job of
 merge:
 
 1. It compares the checksum file with the `SHA256SUMS` of the GitHub release, and stops when they differ.
-2. It downloads the NIF of its runner, checks it against the checksum file, and loads it, as a consumer's build does.
+2. It verifies the checksum of the downloaded NIF and tests it against local HTTP servers.
 3. It runs `mix hex.publish --yes`, which uploads the package and its docs, and fails when the log says `Publishing failed` or `Publishing docs failed`.
 
 The job stores no Hex key. It runs in the GitHub environment `hex`, which only

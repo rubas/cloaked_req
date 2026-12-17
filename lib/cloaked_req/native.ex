@@ -34,11 +34,12 @@ defmodule CloakedReq.Native do
   @doc """
   Builds a Rust-side HTTP client with its own connection pool.
 
+  The optional roots are DER certificates that replace the default trust store.
   The config map is passed directly to the NIF (decoded via Rustler's NifMap).
   Returns `{:ok, reference()}` for the pooled client (managed by the BEAM
   garbage collector) or `{:error, %CloakedReq.Error{}}`.
   """
-  @spec new_pool(map(), nil | [binary()]) :: {:ok, reference()} | {:error, Error.t()}
+  @spec new_pool(map(), nil | nonempty_list(binary())) :: {:ok, reference()} | {:error, Error.t()}
   def new_pool(config, roots \\ nil) when is_map(config) do
     result = if roots, do: nif_new_pool_with_roots(config, roots), else: nif_new_pool(config)
 

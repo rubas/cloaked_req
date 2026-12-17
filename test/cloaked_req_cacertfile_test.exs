@@ -66,7 +66,25 @@ defmodule CloakedReq.CACertFileTest do
     for invalid <- [false, "", dir, path <> ".missing", path <> <<0>>] do
       assert {:error, %Error{type: :invalid_request} = error} = Pool.new(cacertfile: invalid)
       refute inspect(error) =~ dir
+      assert {:error, %AdapterError{error: ^error}} = request("https://127.0.0.1:1", cacertfile: invalid)
     end
+  end
+
+  test "rejects an empty bundle with an actionable message", %{path: path} do
+    for empty <- ["", " \r\n"] do
+      File.write!(path, empty)
+
+      assert {:error, %Error{message: "cacertfile must contain at least one PEM certificate"}} =
+               Pool.new(cacertfile: path)
+    end
+  end
+
+  test "accepts repeated roots and enforces the exact size limit", %{path: path, root: root} do
+    bundle = pem(root) <> pem(root)
+    File.write!(path, [bundle, :binary.copy(" ", 1_048_576 - byte_size(bundle))])
+    assert {:ok, %Pool{}} = Pool.new(cacertfile: path)
+    File.write!(path, " ", [:append])
+    assert {:error, %Error{type: :invalid_request}} = Pool.new(cacertfile: path)
   end
 
   test "rejects the whole file if a block is malformed or the file is too large", %{path: path, root: root} do
@@ -74,8 +92,8 @@ defmodule CloakedReq.CACertFileTest do
     invalid = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
 
     for data <- [
-          "",
-          " ",
+          String.trim_trailing(valid) <> pem(:public_key.pkix_test_root_cert(~c"other CA", @key)),
+          valid <> pem(%{cert: <<0x30, 3, 2, 1, 1>>}),
           valid <> "junk",
           pem(%{cert: root.cert <> <<0>>}),
           pem(%{cert: <<0x30, 3, 2, 1, 1>>}) <> valid,

@@ -7,7 +7,7 @@ defmodule CloakedReq.Roots do
   @begin_cert "-----BEGIN CERTIFICATE-----"
   @end_cert "\n-----END CERTIFICATE-----"
 
-  @spec load(term(), boolean()) :: {:ok, nil | [binary()]} | {:error, Error.t()}
+  @spec load(term(), boolean()) :: {:ok, nil | nonempty_list(binary())} | {:error, Error.t()}
   def load(nil, _skip), do: {:ok, nil}
   def load(_path, true), do: invalid("cannot be combined with insecure_skip_verify")
 
@@ -33,6 +33,7 @@ defmodule CloakedReq.Roots do
          {:ok, data} when byte_size(data) == size <- :file.read(file, size + 1) do
       parse(String.trim_leading(data), [])
     else
+      :eof -> parse("", [])
       _ -> invalid("must be a stable, readable file of at most 1 MiB")
     end
   end
@@ -40,6 +41,7 @@ defmodule CloakedReq.Roots do
   defp parse(<<@begin_cert, rest::binary>>, certs) do
     with [newline, rest] when newline in ["", "\r"] <- :binary.split(rest, "\n"),
          [body, tail] <- :binary.split(rest, @end_cert),
+         true <- tail == "" or String.starts_with?(tail, ["\n", "\r\n"]),
          {:ok, der} <- Base.decode64(body, ignore: :whitespace),
          true <- single_sequence?(der) do
       parse(String.trim_leading(tail), [der | certs])
@@ -48,6 +50,7 @@ defmodule CloakedReq.Roots do
     end
   end
 
+  defp parse("", []), do: invalid("must contain at least one PEM certificate")
   defp parse("", [_ | _] = certs), do: {:ok, certs}
   defp parse(_, _), do: invalid("must contain only PEM certificates")
 

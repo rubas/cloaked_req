@@ -30,7 +30,7 @@ defmodule CloakedReq.Roots do
     with {:ok, info} <- :file.read_file_info(file),
          %File.Stat{type: :regular, major_device: ^device, inode: ^inode, size: size} <- File.Stat.from_record(info),
          true <- size <= @limit,
-         {:ok, data} when byte_size(data) == size <- :file.read(file, @limit + 1) do
+         {:ok, data} when byte_size(data) == size <- :file.read(file, size + 1) do
       parse(String.trim_leading(data), [])
     else
       _ -> invalid("must be a stable, readable file of at most 1 MiB")

@@ -78,7 +78,8 @@ arriving has no total limit.
 ### Private certificate authorities
 
 Set `:cacertfile` to trust a private certificate authority. The certificates in the file replace the default roots.
-The client still checks the certificate chain and the hostname, including through a CONNECT proxy.
+The client still checks the certificate chain and the hostname. When using an HTTPS proxy, include roots for both
+the proxy and the destination.
 
 ```elixir
 Req.new(url: "https://internal.example.com")
@@ -91,7 +92,8 @@ PEM `CERTIFICATE` blocks and whitespace. If any certificate is invalid, the adap
 
 Each request with `:cacertfile` gets its own client outside the shared cache. To reuse connections, pass the path to
 `CloakedReq.Pool.new!(cacertfile: path)` instead. The pool reads the file once. Build a new pool after rotating the roots.
-Combining `:cacertfile` with `insecure_skip_verify: true` or a request's `:pool` returns an `:invalid_request` error.
+Setting `:cacertfile` and `insecure_skip_verify: true` together on the same request or pool returns an `:invalid_request`
+error. A request using a pool cannot set `:cacertfile`. The pool's verification settings always apply.
 
 ### Exact header sets
 

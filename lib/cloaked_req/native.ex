@@ -38,9 +38,11 @@ defmodule CloakedReq.Native do
   Returns `{:ok, reference()}` for the pooled client (managed by the BEAM
   garbage collector) or `{:error, %CloakedReq.Error{}}`.
   """
-  @spec new_pool(map()) :: {:ok, reference()} | {:error, Error.t()}
-  def new_pool(config) when is_map(config) do
-    case nif_new_pool(config) do
+  @spec new_pool(map(), nil | [binary()]) :: {:ok, reference()} | {:error, Error.t()}
+  def new_pool(config, roots \\ nil) when is_map(config) do
+    result = if roots, do: nif_new_pool_with_roots(config, roots), else: nif_new_pool(config)
+
+    case result do
       {:ok, ref} -> {:ok, ref}
       {:error, native_error} -> {:error, to_error(native_error)}
     end
@@ -93,6 +95,7 @@ defmodule CloakedReq.Native do
   defp to_error_type("nif_panic"), do: :nif_panic
 
   defp nif_create_cookie_jar, do: :erlang.nif_error(:nif_not_loaded)
+  defp nif_new_pool_with_roots(_config, _roots), do: :erlang.nif_error(:nif_not_loaded)
   defp nif_new_pool(_config), do: :erlang.nif_error(:nif_not_loaded)
 
   defp nif_perform_request(_payload, _body, _token, _cookie_jar_ref, _pool_ref), do: :erlang.nif_error(:nif_not_loaded)

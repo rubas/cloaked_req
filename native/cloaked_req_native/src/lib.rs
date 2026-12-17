@@ -20,6 +20,7 @@ use rustler::{Encoder, Env, LocalPid, Monitor, OwnedEnv, ResourceArc, Term};
 use serde_json::{Value, json};
 use wreq::cookie::Jar;
 use wreq::header::{HeaderMap, HeaderName, HeaderValue, OrigHeaderMap};
+use wreq::tls::trust::CertStore;
 use wreq::{Client, Method, Proxy};
 use wreq_util::Profile;
 
@@ -104,7 +105,13 @@ fn get_or_build_client(
 
     // Build with no lock held so a slow Client::build() never blocks other
     // cache users. A racing duplicate build is harmless: the loser is dropped.
-    let client = build_client(emulation, insecure_skip_verify, connect_timeout_ms, None)?;
+    let client = build_client(
+        emulation,
+        insecure_skip_verify,
+        connect_timeout_ms,
+        None,
+        None,
+    )?;
 
     let mut cache = CLIENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = cache.get(&key) {
@@ -119,6 +126,7 @@ fn build_client(
     insecure_skip_verify: bool,
     connect_timeout_ms: u64,
     pool_idle_timeout_ms: Option<u64>,
+    roots: Option<CertStore>,
 ) -> Result<Client, NativeError> {
     let mut builder = Client::builder()
         .pool_max_idle_per_host(20)
@@ -141,7 +149,9 @@ fn build_client(
         builder = builder.emulation(profile);
     }
 
-    if insecure_skip_verify {
+    if let Some(roots) = roots {
+        builder = builder.tls_cert_store(roots);
+    } else if insecure_skip_verify {
         builder = builder.tls_cert_verification(false);
     }
 
@@ -202,14 +212,47 @@ fn nif_create_cookie_jar() -> ResourceArc<CookieJarResource> {
 /// Builds a dedicated HTTP client with its own connection pool.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn nif_new_pool<'a>(env: Env<'a>, config: NativePoolConfig) -> Term<'a> {
+    new_pool(config, None).encode(env)
+}
+
+// An explicit entry point prevents older precompiled NIFs from silently
+// ignoring a new field in the pool config and using their default roots.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn nif_new_pool_with_roots<'a>(
+    env: Env<'a>,
+    config: NativePoolConfig,
+    roots: Vec<Binary<'a>>,
+) -> Term<'a> {
+    let store = roots
+        .into_iter()
+        .fold(CertStore::builder(), |store, der| {
+            store.add_der_cert(der.as_slice())
+        })
+        .build()
+        .map_err(|_| {
+            NativeError::new(
+                "invalid_request",
+                "cacertfile contains an invalid certificate",
+                json!({}),
+            )
+        });
+    store
+        .and_then(|store| new_pool(config, Some(store)))
+        .encode(env)
+}
+
+fn new_pool(
+    config: NativePoolConfig,
+    roots: Option<CertStore>,
+) -> Result<ResourceArc<ClientResource>, NativeError> {
     build_client(
         config.emulation.as_deref(),
         config.insecure_skip_verify,
         config.connect_timeout_ms,
         config.pool_idle_timeout_ms,
+        roots,
     )
     .map(|client| ResourceArc::new(ClientResource { client }))
-    .encode(env)
 }
 
 #[rustler::nif]
@@ -1017,7 +1060,7 @@ mod tests {
         // distinct values than the cap and confirm the LRU never grows past it,
         // so a malicious or accidental rotation cannot leak Clients forever.
         for i in 0..(CLIENT_CACHE_CAP + 50) {
-            let _ = build_client(None, false, 900_000 + i as u64, None).map(|client| {
+            let _ = build_client(None, false, 900_000 + i as u64, None, None).map(|client| {
                 let mut cache = CLIENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
                 cache.put((None, false, 900_000 + i as u64), client);
             });
@@ -1040,13 +1083,13 @@ mod tests {
 
     #[test]
     fn build_client_accepts_pool_idle_timeout() {
-        let result = build_client(Some("chrome_136"), false, 30_000, Some(5_000));
+        let result = build_client(Some("chrome_136"), false, 30_000, Some(5_000), None);
         assert!(result.is_ok(), "pool client with idle timeout should build");
     }
 
     #[test]
     fn build_client_rejects_unknown_emulation_profile() {
-        let result = build_client(Some("unknown_browser"), false, 30_000, None);
+        let result = build_client(Some("unknown_browser"), false, 30_000, None, None);
         let err = result.map(drop).expect_err("expected error");
         assert_eq!(err.type_name, "invalid_request");
         assert_eq!(err.message, "unknown emulation profile");

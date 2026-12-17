@@ -29,6 +29,9 @@ defmodule CloakedReq.Pool do
 
   - `:impersonate` - profile atom (e.g. `:chrome_136`); `nil` for none
   - `:insecure_skip_verify` - boolean, default `false`
+  - `:cacertfile` - trusted local path to a PEM file of CA certificates, up to
+    1 MiB. The pool reads it once and trusts only those roots. Don't combine
+    this option with `insecure_skip_verify: true` or override it on a request.
   - `:connect_timeout` - socket connect timeout in milliseconds, default 30_000
   - `:pool_idle_timeout` - how long an idle connection is kept before it is
     closed, in milliseconds; `nil` (the default) uses wreq's own default
@@ -86,13 +89,17 @@ defmodule CloakedReq.Pool do
          {:ok, insecure_skip_verify} <- Request.normalize_insecure_skip_verify(options[:insecure_skip_verify]),
          {:ok, connect_timeout} <- Request.normalize_connect_timeout(options[:connect_timeout], "connect_timeout"),
          {:ok, pool_idle_timeout} <- normalize_pool_idle_timeout(options[:pool_idle_timeout]),
+         {:ok, roots} <- CloakedReq.Roots.load(options[:cacertfile], insecure_skip_verify),
          {:ok, ref} <-
-           Native.new_pool(%{
-             emulation: emulation,
-             insecure_skip_verify: insecure_skip_verify,
-             connect_timeout_ms: connect_timeout,
-             pool_idle_timeout_ms: pool_idle_timeout
-           }) do
+           Native.new_pool(
+             %{
+               emulation: emulation,
+               insecure_skip_verify: insecure_skip_verify,
+               connect_timeout_ms: connect_timeout,
+               pool_idle_timeout_ms: pool_idle_timeout
+             },
+             roots
+           ) do
       {:ok, %__MODULE__{ref: ref}}
     end
   end
@@ -124,6 +131,7 @@ defmodule CloakedReq.Pool do
            |> Keyword.validate(
              impersonate: nil,
              insecure_skip_verify: false,
+             cacertfile: nil,
              connect_timeout: 30_000,
              pool_idle_timeout: nil
            ) do

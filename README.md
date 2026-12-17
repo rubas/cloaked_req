@@ -58,6 +58,7 @@ request =
 | Option                  | Type                        | Default | Description                                   |
 | ----------------------- | --------------------------- | ------- | --------------------------------------------- |
 | `:impersonate`          | atom                        | `nil`   | Browser profile, for example `:chrome_136`    |
+| `:cacertfile`           | path string                 | `nil`   | PEM file of trusted CA certificates           |
 | `:cookie_jar`           | `CookieJar.t()`             | `nil`   | Stores and sends cookies across requests      |
 | `:default_headers`      | boolean                     | `true`  | Send the profile's default headers            |
 | `:header_order`         | list of header names        | `nil`   | Wire order of the request headers             |
@@ -73,6 +74,24 @@ Req's `:receive_timeout` (default 15 s) starts with the request. Until the respo
 that does not reset. DNS, connect, TLS, and the upload of the request body all count against it, so a large upload on a
 slow link needs a larger value. After the headers, it limits each wait for the next body chunk, so a body that keeps
 arriving has no total limit.
+
+### Private certificate authorities
+
+Set `:cacertfile` to trust a private certificate authority. The certificates in the file replace the default roots.
+The client still checks the certificate chain and the hostname, including through a CONNECT proxy.
+
+```elixir
+Req.new(url: "https://internal.example.com")
+|> CloakedReq.attach(cacertfile: "/etc/ssl/internal-ca.pem")
+|> Req.get!()
+```
+
+Use a path from trusted local configuration. Never take it from a remote caller. The file can hold up to 1 MiB of
+PEM `CERTIFICATE` blocks and whitespace. If any certificate is invalid, the adapter rejects the whole file.
+
+Each request with `:cacertfile` gets its own client outside the shared cache. To reuse connections, pass the path to
+`CloakedReq.Pool.new!(cacertfile: path)` instead. The pool reads the file once. Build a new pool after rotating the roots.
+Combining `:cacertfile` with `insecure_skip_verify: true` or a request's `:pool` returns an `:invalid_request` error.
 
 ### Exact header sets
 

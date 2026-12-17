@@ -7,6 +7,8 @@ defmodule CloakedReq do
   - `run/1`: adapter entry point, called by Req
   """
 
+  import Req.Request, only: [get_option: 2]
+
   alias CloakedReq.AdapterError
   alias CloakedReq.CookieJar
   alias CloakedReq.Error
@@ -16,6 +18,7 @@ defmodule CloakedReq do
   alias CloakedReq.Response
 
   @custom_req_options [
+    :cacertfile,
     :cookie_jar,
     :default_headers,
     :header_order,
@@ -31,6 +34,10 @@ defmodule CloakedReq do
 
   Supported adapter-relevant options:
 
+  - `:cacertfile` - trusted local path to a PEM file of CA certificates, up to
+    1 MiB. These replace the default roots for this request alone. Chain and
+    hostname checks still apply. For reuse, set this option on the pool.
+    Cannot be combined with `:pool` or `insecure_skip_verify: true`.
   - `:cookie_jar` - `%CloakedReq.CookieJar{}` for automatic cookie persistence
   - `:connect_options` - Req transport options for `:timeout`, `:proxy`, and `:proxy_headers`.
     `:timeout` (default: 30 s) bounds opening a connection: DNS, TCP, the proxy
@@ -106,14 +113,14 @@ defmodule CloakedReq do
   """
   @spec run(Req.Request.t()) :: {Req.Request.t(), Req.Response.t() | Exception.t()}
   def run(%Req.Request{} = request) do
-    jar = Req.Request.get_option(request, :cookie_jar, nil)
-    pool = Req.Request.get_option(request, :pool, nil)
+    jar = get_option(request, :cookie_jar)
+    pool = get_option(request, :pool)
+    path = get_option(request, :cacertfile)
 
     with :ok <- validate_cookie_jar(jar),
-         :ok <- validate_pool(pool),
          jar_ref = if(jar, do: jar.ref),
-         pool_ref = if(pool, do: pool.ref),
          {:ok, {payload, body}} <- Request.to_native_payload(request),
+         {:ok, pool_ref} <- pool_ref(pool, path, payload),
          {:ok, response_meta, response_body} <-
            Native.perform_request(payload, body, jar_ref, pool_ref) do
       {request, Response.from_native(response_meta, response_body)}
@@ -139,11 +146,22 @@ defmodule CloakedReq do
     {:error, Error.new(:invalid_request, "cookie_jar must be a %CloakedReq.CookieJar{}")}
   end
 
-  @spec validate_pool(nil | Pool.t()) :: :ok | {:error, Error.t()}
-  defp validate_pool(nil), do: :ok
-  defp validate_pool(%Pool{}), do: :ok
+  @spec pool_ref(term(), term(), map()) :: {:ok, reference() | nil} | {:error, Error.t()}
+  defp pool_ref(nil, nil, _payload), do: {:ok, nil}
+  defp pool_ref(%Pool{ref: ref}, nil, _payload), do: {:ok, ref}
 
-  defp validate_pool(_value) do
+  defp pool_ref(%Pool{}, _path, _payload) do
+    {:error, Error.new(:invalid_request, "set cacertfile on the pool instead of the request")}
+  end
+
+  # A one-off pool keeps custom roots out of the shared client cache.
+  defp pool_ref(nil, path, payload) do
+    with {:ok, roots} <- CloakedReq.Roots.load(path, payload.insecure_skip_verify) do
+      payload |> Map.put(:pool_idle_timeout_ms, nil) |> Native.new_pool(roots)
+    end
+  end
+
+  defp pool_ref(_pool, _path, _payload) do
     {:error, Error.new(:invalid_request, "pool must be a %CloakedReq.Pool{}")}
   end
 
@@ -174,7 +192,7 @@ defmodule CloakedReq do
 
   @spec put_explicit_user_agent(Req.Request.t()) :: Req.Request.t()
   defp put_explicit_user_agent(%Req.Request{} = request) do
-    case Req.Request.get_option(request, :user_agent) do
+    case get_option(request, :user_agent) do
       nil -> request
       user_agent -> Req.Request.put_new_header(request, "user-agent", user_agent)
     end

@@ -66,6 +66,16 @@ defmodule CloakedReq.PoolTest do
     assert {:error, %Error{type: :invalid_request}} = Pool.new(pool_idle_timeout: -1)
   end
 
+  test "new/1 rejects timeouts above the native unsigned 64-bit maximum" do
+    max = Integer.pow(2, 64) - 1
+    assert {:ok, %Pool{}} = Pool.new(connect_timeout: max, pool_idle_timeout: max)
+
+    for key <- [:connect_timeout, :pool_idle_timeout] do
+      assert {:error, %Error{type: :invalid_request, message: message}} = Pool.new([{key, max + 1}])
+      assert message == "#{key} must be at most #{max}"
+    end
+  end
+
   test "unknown option is rejected with its name" do
     assert {:error, %Error{type: :invalid_request, message: "unknown pool options: :impersonation"}} =
              Pool.new(impersonation: :chrome_136)

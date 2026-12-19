@@ -53,6 +53,26 @@ defmodule CloakedReq.AdapterTest do
            }
   end
 
+  test "request timeouts and the body limit must fit the native unsigned 64-bit fields" do
+    max = Integer.pow(2, 64) - 1
+    request = Req.new(url: "https://example.com")
+
+    valid = CloakedReq.attach(request, receive_timeout: max, connect_options: [timeout: max], max_body_size: max)
+
+    assert {:ok, {%{receive_timeout_ms: ^max, connect_timeout_ms: ^max, max_body_size_bytes: ^max}, nil}} =
+             Request.to_native_payload(valid)
+
+    for {field, options} <- [
+          {"receive_timeout", [receive_timeout: max + 1]},
+          {"connect_options timeout", [connect_options: [timeout: max + 1]]},
+          {"max_body_size", [max_body_size: max + 1]}
+        ] do
+      invalid = CloakedReq.attach(request, options)
+      assert {:error, %Error{type: :invalid_request, message: message}} = Request.to_native_payload(invalid)
+      assert message == "#{field} must be at most #{max}"
+    end
+  end
+
   test "adapter returns adapter error on unsupported request shape" do
     request =
       [url: "https://example.com", into: fn _chunk, acc -> {:cont, acc} end]

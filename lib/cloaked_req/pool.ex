@@ -140,9 +140,5 @@ defmodule CloakedReq.Pool do
 
   @spec normalize_pool_idle_timeout(term()) :: {:ok, nil | pos_integer()} | {:error, Error.t()}
   defp normalize_pool_idle_timeout(nil), do: {:ok, nil}
-  defp normalize_pool_idle_timeout(value) when is_integer(value) and value > 0, do: {:ok, value}
-
-  defp normalize_pool_idle_timeout(_value) do
-    {:error, Error.new(:invalid_request, "pool_idle_timeout must be a positive integer or nil")}
-  end
+  defp normalize_pool_idle_timeout(value), do: Request.normalize_positive_u64(value, "pool_idle_timeout", " or nil")
 end

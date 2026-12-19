@@ -11,6 +11,7 @@ defmodule CloakedReq.Request do
 
   alias CloakedReq.Error
 
+  @max_u64 0xFFFF_FFFF_FFFF_FFFF
   @default_max_body_size 10_485_760
   @default_connect_timeout 30_000
   @supported_connect_options [:timeout, :proxy, :proxy_headers]
@@ -31,7 +32,7 @@ defmodule CloakedReq.Request do
          {:ok, body} <- normalize_body(request.body, max_body_size),
          {:ok, client_options} <- normalize_client_options(request),
          {:ok, receive_timeout} <-
-           normalize_receive_timeout(get_option(request, :receive_timeout, 15_000)),
+           normalize_positive_u64(get_option(request, :receive_timeout, 15_000), "receive_timeout"),
          {:ok, connect_options} <-
            normalize_connect_options(get_option(request, :connect_options, [])),
          {:ok, local_address} <-
@@ -69,11 +70,7 @@ defmodule CloakedReq.Request do
 
   @spec normalize_max_body_size(term()) :: {:ok, pos_integer() | nil} | {:error, Error.t()}
   defp normalize_max_body_size(:unlimited), do: {:ok, nil}
-  defp normalize_max_body_size(value) when is_integer(value) and value > 0, do: {:ok, value}
-
-  defp normalize_max_body_size(_value) do
-    {:error, Error.new(:invalid_request, "max_body_size must be a positive integer or :unlimited")}
-  end
+  defp normalize_max_body_size(value), do: normalize_positive_u64(value, "max_body_size", " or :unlimited")
 
   @spec normalize_body(term(), pos_integer() | nil) :: {:ok, nil | binary()} | {:error, Error.t()}
   defp normalize_body(nil, _max), do: {:ok, nil}
@@ -164,13 +161,6 @@ defmodule CloakedReq.Request do
   @spec header_name?(term()) :: boolean()
   defp header_name?(name), do: is_binary(name) and name =~ ~r/\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
 
-  @spec normalize_receive_timeout(term()) :: {:ok, pos_integer()} | {:error, Error.t()}
-  defp normalize_receive_timeout(value) when is_integer(value) and value > 0, do: {:ok, value}
-
-  defp normalize_receive_timeout(_value) do
-    {:error, Error.new(:invalid_request, "receive_timeout must be a positive integer")}
-  end
-
   @spec normalize_connect_options(term()) ::
           {:ok, %{timeout: pos_integer(), proxy: nil | map()}} | {:error, Error.t()}
   defp normalize_connect_options(nil), do: {:ok, %{timeout: @default_connect_timeout, proxy: nil}}
@@ -216,12 +206,20 @@ defmodule CloakedReq.Request do
   in the error message so each caller reports its own option name.
   """
   @spec normalize_connect_timeout(term(), String.t()) :: {:ok, pos_integer()} | {:error, Error.t()}
-  def normalize_connect_timeout(value, field \\ "connect_options timeout")
+  def normalize_connect_timeout(value, field \\ "connect_options timeout"), do: normalize_positive_u64(value, field)
 
-  def normalize_connect_timeout(value, _field) when is_integer(value) and value > 0, do: {:ok, value}
+  @doc false
+  @spec normalize_positive_u64(term(), String.t(), String.t()) :: {:ok, pos_integer()} | {:error, Error.t()}
+  def normalize_positive_u64(value, field, suffix \\ "")
 
-  def normalize_connect_timeout(_value, field) do
-    {:error, Error.new(:invalid_request, "#{field} must be a positive integer")}
+  def normalize_positive_u64(value, _field, _suffix) when value in 1..@max_u64, do: {:ok, value}
+
+  def normalize_positive_u64(value, field, _suffix) when is_integer(value) and value > @max_u64 do
+    {:error, Error.new(:invalid_request, "#{field} must be at most #{@max_u64}")}
+  end
+
+  def normalize_positive_u64(_value, field, suffix) do
+    {:error, Error.new(:invalid_request, "#{field} must be a positive integer#{suffix}")}
   end
 
   @spec normalize_proxy(term(), term()) :: {:ok, nil | map()} | {:error, Error.t()}

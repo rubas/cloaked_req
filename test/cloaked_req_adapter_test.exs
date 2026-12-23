@@ -100,6 +100,16 @@ defmodule CloakedReq.AdapterTest do
              Request.to_native_payload(request)
   end
 
+  test "relative URL path returns error" do
+    request =
+      [url: %URI{scheme: "https", host: "example.com", path: "items"}]
+      |> Req.new()
+      |> CloakedReq.attach()
+
+    assert {:error, %Error{type: :invalid_request, message: "url path must start with a slash"}} =
+             Request.to_native_payload(request)
+  end
+
   test "unsupported scheme returns error" do
     request =
       [url: "https://example.com"]
@@ -465,6 +475,16 @@ defmodule CloakedReq.AdapterTest do
       [url: "https://example.com"]
       |> Req.new()
       |> CloakedReq.attach(local_address: "not-an-ip")
+
+    assert {:error, %Error{type: :invalid_request, message: "local_address is not a valid IP address"}} =
+             Request.to_native_payload(request)
+  end
+
+  test "packed binary local_address returns error" do
+    request =
+      [url: "https://example.com"]
+      |> Req.new()
+      |> CloakedReq.attach(local_address: <<192, 168, 1, 1>>)
 
     assert {:error, %Error{type: :invalid_request, message: "local_address is not a valid IP address"}} =
              Request.to_native_payload(request)

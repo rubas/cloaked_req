@@ -100,15 +100,20 @@ defmodule CloakedReqHeadersTest do
     end
   end
 
-  # wreq decodes the body itself, so it asks for the encodings it can decode
+  # The NIF decodes the body itself, so it asks for the encodings it can decode
   # when the request does not. Send accept-encoding to own its value and place.
-  test "default_headers: false still gets wreq's accept-encoding when the request has none" do
-    raw =
-      capture_request(&CloakedReq.attach(&1, impersonate: :chrome_136, default_headers: false),
-        headers: [{"x-a", "1"}]
-      )
+  test "asks for every encoding when neither the request nor the profile has accept-encoding" do
+    for options <- [[], [pool: Pool.new!()], [impersonate: :chrome_136, default_headers: false]] do
+      raw = capture_request(&CloakedReq.attach(&1, options))
+      assert wire_headers(raw) == [{"accept-encoding", "zstd,gzip,deflate,br"}]
+    end
+  end
 
-    assert [{"x-a", "1"}, {"accept-encoding", _}] = wire_headers(raw)
+  test "a request accept-encoding replaces the default one" do
+    for options <- [[], [default_headers: false]] do
+      raw = capture_request(&CloakedReq.attach(&1, options), headers: [{"accept-encoding", "br"}])
+      assert wire_headers(raw) == [{"accept-encoding", "br"}]
+    end
   end
 
   describe "header_order" do

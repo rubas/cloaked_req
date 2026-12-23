@@ -6,6 +6,17 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ## [Unreleased]
 
+### Fixed
+
+- A gzip response body of several members, such as a concatenated log file, returned HTTP 200 with only the first member when they arrived in one read, and a transport error otherwise. The NIF now decodes every member. Like Chrome, it ignores bytes after the last member.
+- A response body that arrived in many small pieces took many times its size in memory, for example 153 MB for a 4 MB body in pieces of 100 bytes. `:max_body_size` didn't stop it. The NIF now copies the body into one buffer.
+- With Req's `legacy_headers_as_lists` option, every request with a header raised `Protocol.UndefinedError`.
+- A string method such as `method: "PROPFIND"` raised `ArgumentError`. It now reaches the server.
+- A `%URI{}` with a relative path such as `"items"` and a packed `:local_address` such as `<<192, 168, 1, 1>>` raised an error. Both now return `invalid_request`.
+- An unknown `:impersonate` profile on a request through a pool was ignored. It now returns `invalid_request`, as the README says.
+- The first request blocked a BEAM scheduler for up to 10 ms while the NIF started its worker threads. They now start when the NIF loads.
+- The README said that `raw: true` has no effect. It turns off Req's decoding, so a JSON body stays a string.
+
 ## [0.8.3] - 23.12.2026
 
 ### Changed

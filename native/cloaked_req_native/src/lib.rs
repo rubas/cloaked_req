@@ -16,14 +16,19 @@ use std::time::Duration;
 use async_compression::tokio::bufread::GzipDecoder;
 use error::NativeError;
 use futures_util::future::{AbortHandle, Abortable};
-use futures_util::{FutureExt, TryStreamExt};
+use futures_util::stream::{self, BoxStream};
+use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lru::LruCache;
 use request::{NativePoolConfig, NativeProxyConfig, NativeRequest};
 use response::{NativeResponseMeta, RawHeaderValue};
+use rustler::env::SavedTerm;
 use rustler::types::binary::{Binary, NewBinary};
-use rustler::{Encoder, Env, LocalPid, Monitor, OwnedEnv, ResourceArc, Term};
+use rustler::{Atom, Encoder, Env, LocalPid, Monitor, OwnedEnv, ResourceArc, Term};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use tokio_util::bytes::{Bytes, BytesMut};
 use tokio_util::io::StreamReader;
 use wreq::cookie::Jar;
 use wreq::header::{
@@ -36,7 +41,10 @@ use wreq_util::Profile;
 rustler::atoms! {
     ok,
     error,
-    cloaked_req_response
+    cloaked_req_response,
+    head,
+    data,
+    done
 }
 
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -95,6 +103,67 @@ impl rustler::Resource for RequestCancellationResource {
 
     fn down<'a>(&'a self, _env: Env<'a>, _pid: LocalPid, _monitor: Monitor) {
         self.0.abort();
+    }
+}
+
+/// Size at which a chunk of a streamed body goes to Elixir without looking for
+/// more ready data. HTTP/2 frames hold 16 KB and the decoders of wreq return
+/// 4 KB at a time, so one message for each read would cost more than the copy.
+const CHUNK_SIZE: usize = 64 * 1024;
+
+/// The Elixir side of a streamed response.
+///
+/// The task holds no reference to this resource. So the stream also ends when
+/// the BEAM garbage-collects a response that nobody reads.
+struct StreamResource {
+    /// Holds one permit at most: Elixir asks for one chunk at a time.
+    demand: Arc<Notify>,
+    /// The lock keeps a message from leaving after `close` returned.
+    task: Arc<Mutex<AbortHandle>>,
+}
+
+impl StreamResource {
+    fn close(&self) {
+        self.task.lock().unwrap_or_else(|e| e.into_inner()).abort();
+    }
+}
+
+impl rustler::Resource for StreamResource {
+    const IMPLEMENTS_DOWN: bool = true;
+
+    fn down<'a>(&'a self, _env: Env<'a>, _pid: LocalPid, _monitor: Monitor) {
+        self.close();
+    }
+}
+
+impl Drop for StreamResource {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Sends the messages of one streamed response to the caller.
+struct StreamSender {
+    caller: LocalPid,
+    token_env: OwnedEnv,
+    token: SavedTerm,
+    message_env: OwnedEnv,
+    task: Arc<Mutex<AbortHandle>>,
+}
+
+impl StreamSender {
+    fn send(&mut self, message: impl for<'a> FnOnce(Env<'a>) -> Term<'a>) {
+        let task = self.task.lock().unwrap_or_else(|e| e.into_inner());
+        if task.is_aborted() {
+            return;
+        }
+        // It fails when the caller is dead, and then the monitor ends the task.
+        let _ = self.message_env.send_and_clear(&self.caller, |env| {
+            let token = self
+                .token_env
+                .run(|token_env| self.token.load(token_env).in_env(env));
+            (token, message(env))
+        });
     }
 }
 
@@ -259,16 +328,7 @@ fn nif_perform_request<'a>(
         // A `&mut` borrow keeps the future Send: OwnedEnv is Send, not Sync.
         let body_env = &mut token_env;
         let result = AssertUnwindSafe(async move {
-            let body = saved_body.map(|saved| {
-                body_env.run(|env| {
-                    saved
-                        .load(env)
-                        .decode::<Binary>()
-                        .expect("request body was saved as a binary")
-                        .as_slice()
-                        .to_vec()
-                })
-            });
+            let body = saved_body.map(|saved| copy_body(body_env, &saved));
             execute_request_async(request, body, cookie_jar, pool).await
         })
         .catch_unwind()
@@ -302,6 +362,86 @@ fn nif_perform_request<'a>(
     ok().encode(env)
 }
 
+/// Starts a request whose body goes to the caller in chunks.
+///
+/// The caller gets `{token, {:head, meta}}`. After that, each call of
+/// `nif_next_chunk` brings one `{token, {:data, chunk}}` or the last message,
+/// `{token, :done}`. `{token, {:error, error}}` can take the place of each.
+#[rustler::nif]
+fn nif_open_stream<'a>(
+    env: Env<'a>,
+    request: NativeRequest,
+    body: Option<Binary>,
+    token: Term<'a>,
+    cookie_jar: Option<ResourceArc<CookieJarResource>>,
+    pool: Option<ResourceArc<ClientResource>>,
+) -> (Atom, ResourceArc<StreamResource>) {
+    let caller = env.pid();
+    let token_env = OwnedEnv::new();
+    let token = token_env.save(token);
+    let saved_body = body.map(|b| token_env.save(b));
+    let (abort_handle, abort_registration) = AbortHandle::new_pair();
+    let demand = Arc::new(Notify::new());
+    let task = Arc::new(Mutex::new(abort_handle));
+    let stream = ResourceArc::new(StreamResource {
+        demand: demand.clone(),
+        task: task.clone(),
+    });
+    env.monitor(&stream, &caller);
+
+    let mut sender = StreamSender {
+        caller,
+        token_env,
+        token,
+        message_env: OwnedEnv::new(),
+        task,
+    };
+    let task = async move {
+        let result = AssertUnwindSafe(async {
+            let body = saved_body.map(|saved| copy_body(&sender.token_env, &saved));
+            stream_response(request, body, cookie_jar, pool, &demand, &mut sender).await
+        })
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|payload| Err(panic_error(&*payload)));
+
+        sender.send(|env| match result {
+            Ok(()) => done().to_term(env),
+            Err(native_error) => (error(), native_error).encode(env),
+        });
+    };
+
+    RUNTIME.spawn(Abortable::new(task, abort_registration));
+
+    (ok(), stream)
+}
+
+/// Asks for the next chunk of a streamed body.
+#[rustler::nif]
+fn nif_next_chunk(stream: ResourceArc<StreamResource>) -> Atom {
+    stream.demand.notify_one();
+    ok()
+}
+
+/// Ends a stream. The caller gets no message of it after this returns.
+#[rustler::nif]
+fn nif_close_stream(stream: ResourceArc<StreamResource>) -> Atom {
+    stream.close();
+    ok()
+}
+
+/// Copies a saved request body out of its env.
+fn copy_body(env: &OwnedEnv, saved: &SavedTerm) -> Vec<u8> {
+    env.run(|env| {
+        saved
+            .load(env)
+            .decode::<Binary>()
+            .expect("request body was saved as a binary")
+            .as_slice()
+            .to_vec()
+    })
+}
+
 fn panic_error(payload: &(dyn Any + Send)) -> NativeError {
     let reason = payload
         .downcast_ref::<&str>()
@@ -328,48 +468,66 @@ fn encode_request_result<'a>(
     }
 }
 
-/// Copies the body into one buffer. A kept chunk would hold the whole read
-/// buffer it came in, so a body in small pieces would take many times its size.
-async fn read_body_with_limit(
-    response: wreq::Response,
-    max_size: Option<u64>,
-    gzip: bool,
-) -> Result<Vec<u8>, NativeError> {
-    let limit = max_size.unwrap_or(u64::MAX);
-    // One byte more tells a body at the limit from a body over it.
-    let read_limit = limit.saturating_add(1);
-    let mut reader = StreamReader::new(response.bytes_stream().map_err(std::io::Error::other));
-    let mut body = Vec::new();
+/// The decoded body of a response.
+struct ResponseBody {
+    chunks: BoxStream<'static, std::io::Result<Bytes>>,
+    receive_timeout: Duration,
+    limit: u64,
+    size: u64,
+}
 
-    if gzip {
-        let mut next_member = !reader.fill_buf().await.map_err(body_error)?.is_empty();
-        while next_member {
-            GzipDecoder::new(&mut reader)
-                .take(read_limit - body.len() as u64)
-                .read_to_end(&mut body)
-                .await
-                .map_err(body_error)?;
-            // Like browsers, ignore bytes after a member that start no other one.
-            next_member = body.len() as u64 <= limit
-                && reader.fill_buf().await.map_err(body_error)?.first() == Some(&0x1f);
-        }
-    } else {
-        reader
-            .take(read_limit)
-            .read_to_end(&mut body)
+impl ResponseBody {
+    /// Waits for data and appends it to `buffer`. Returns `false` at the end of
+    /// the body. The timeout starts here, so the time between two reads, in
+    /// which the consumer of a stream works, doesn't count.
+    ///
+    /// The buffer gets a copy, because a kept chunk would hold the whole read
+    /// buffer it came in. A body in small pieces would take many times its size.
+    async fn read(&mut self, buffer: &mut Vec<u8>) -> Result<bool, NativeError> {
+        let message = "failed to read response body";
+        let chunk = timeout(self.receive_timeout, self.chunks.next())
             .await
-            .map_err(body_error)?;
-    }
+            .map_err(|_| timeout_error(message))?;
+        let Some(chunk) = chunk.transpose().map_err(body_error)? else {
+            return Ok(false);
+        };
 
-    if body.len() as u64 > limit {
-        return Err(NativeError::new(
-            "invalid_request",
-            "response body exceeds max_body_size",
-            json!({"limit": limit}),
-        ));
+        self.size += chunk.len() as u64;
+        if self.size > self.limit {
+            return Err(NativeError::new(
+                "invalid_request",
+                "response body exceeds max_body_size",
+                json!({"limit": self.limit}),
+            ));
+        }
+        buffer.extend_from_slice(&chunk);
+        Ok(true)
     }
+}
 
-    Ok(body)
+/// Decodes every member of a gzip body.
+fn gunzip<R>(reader: R) -> impl Stream<Item = std::io::Result<Bytes>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let start = (GzipDecoder::new(reader), true);
+    stream::try_unfold(start, |(mut decoder, first)| async move {
+        if first && decoder.get_mut().fill_buf().await?.is_empty() {
+            return Ok(None);
+        }
+        loop {
+            let mut chunk = BytesMut::with_capacity(CHUNK_SIZE);
+            if decoder.read_buf(&mut chunk).await? > 0 {
+                return Ok(Some((chunk.freeze(), (decoder, false))));
+            }
+            // Like browsers, ignore bytes after a member that start no other one.
+            let mut reader = decoder.into_inner();
+            if reader.fill_buf().await?.first() != Some(&0x1f) {
+                return Ok(None);
+            }
+            decoder = GzipDecoder::new(reader);
+        }
+    })
 }
 
 async fn execute_request_async(
@@ -378,6 +536,56 @@ async fn execute_request_async(
     cookie_jar: Option<ResourceArc<CookieJarResource>>,
     pool: Option<ResourceArc<ClientResource>>,
 ) -> Result<(NativeResponseMeta, Vec<u8>), NativeError> {
+    let (meta, mut body) = open_response(request, body, cookie_jar, pool).await?;
+    let mut buffer = Vec::new();
+    while body.read(&mut buffer).await? {}
+    Ok((meta, buffer))
+}
+
+/// Sends the response to Elixir. It reads the body only on demand, so a slow
+/// consumer slows the server down and nothing piles up here.
+async fn stream_response(
+    request: NativeRequest,
+    body: Option<Vec<u8>>,
+    cookie_jar: Option<ResourceArc<CookieJarResource>>,
+    pool: Option<ResourceArc<ClientResource>>,
+    demand: &Notify,
+    sender: &mut StreamSender,
+) -> Result<(), NativeError> {
+    let (meta, mut body) = open_response(request, body, cookie_jar, pool).await?;
+    sender.send(|env| (head(), meta).encode(env));
+
+    demand.notified().await;
+    let mut more = Ok(true);
+    while matches!(more, Ok(true)) {
+        let mut chunk = Vec::new();
+        more = body.read(&mut chunk).await;
+        while matches!(more, Ok(true)) && chunk.len() < CHUNK_SIZE {
+            let Some(ready) = body.read(&mut chunk).now_or_never() else {
+                break;
+            };
+            more = ready;
+        }
+
+        if !chunk.is_empty() {
+            sender.send(|env| {
+                let chunk: Term = NewBinary::from_slice(env, &chunk).into();
+                (data(), chunk).encode(env)
+            });
+            drop(chunk);
+            demand.notified().await;
+        }
+    }
+    more.map(drop)
+}
+
+/// Sends the request and returns when the response headers are there.
+async fn open_response(
+    request: NativeRequest,
+    body: Option<Vec<u8>>,
+    cookie_jar: Option<ResourceArc<CookieJarResource>>,
+    pool: Option<ResourceArc<ClientResource>>,
+) -> Result<(NativeResponseMeta, ResponseBody), NativeError> {
     let client = match &pool {
         Some(p) => {
             if let Some(name) = &request.emulation {
@@ -400,10 +608,7 @@ async fn execute_request_async(
         )
     })?;
 
-    // Req's :receive_timeout. README.md states what it bounds.
-    let mut builder = client
-        .request(method, request.url.as_str())
-        .read_timeout(Duration::from_millis(request.receive_timeout_ms));
+    let mut builder = client.request(method, request.url.as_str());
 
     // Proxy and source IP are per-request: wreq's connection pool keys on both,
     // so the shared client never reuses a connection across proxies or source
@@ -462,19 +667,29 @@ async fn execute_request_async(
         builder = builder.body(body);
     }
 
-    let response = builder.send().await.map_err(|reason| {
-        if reason.is_builder() {
-            NativeError::new(
-                "invalid_request",
-                "invalid request",
-                json!({"reason": reason.to_string()}),
-            )
-        } else {
-            transport_error("request execution failed", &reason)
-        }
-    })?;
+    // Req's :receive_timeout. README.md states what it bounds.
+    let receive_timeout = Duration::from_millis(request.receive_timeout_ms);
+    let response = timeout(receive_timeout, builder.send())
+        .await
+        .map_err(|_| timeout_error("request execution failed"))?
+        .map_err(|reason| {
+            if reason.is_builder() {
+                NativeError::new(
+                    "invalid_request",
+                    "invalid request",
+                    json!({"reason": reason.to_string()}),
+                )
+            } else {
+                transport_error("request execution failed", &reason)
+            }
+        })?;
 
     let status = response.status().as_u16();
+    let limit = if status == 200 {
+        request.max_body_size_bytes
+    } else {
+        request.max_other_body_size_bytes
+    };
     let gzip = response
         .headers()
         .get(CONTENT_ENCODING)
@@ -487,8 +702,17 @@ async fn execute_request_async(
         .map(|(name, value)| (name.as_str().to_owned(), RawHeaderValue(value.clone())))
         .collect::<Vec<_>>();
 
-    let body = read_body_with_limit(response, request.max_body_size_bytes, gzip).await?;
-
+    let chunks = response.bytes_stream().map_err(std::io::Error::other);
+    let body = ResponseBody {
+        chunks: if gzip {
+            gunzip(StreamReader::new(chunks)).boxed()
+        } else {
+            chunks.boxed()
+        },
+        receive_timeout,
+        limit: limit.unwrap_or(u64::MAX),
+        size: 0,
+    };
     Ok((NativeResponseMeta { status, headers }, body))
 }
 
@@ -500,6 +724,10 @@ fn execute_request(
     pool: Option<ResourceArc<ClientResource>>,
 ) -> Result<(NativeResponseMeta, Vec<u8>), NativeError> {
     RUNTIME.block_on(execute_request_async(request, body, cookie_jar, pool))
+}
+
+fn timeout_error(message: &'static str) -> NativeError {
+    NativeError::new("transport_error", message, json!({"kind": "timeout"}))
 }
 
 fn body_error(reason: std::io::Error) -> NativeError {
@@ -565,6 +793,7 @@ fn on_load(env: Env, _info: Term) -> bool {
     env.register::<CookieJarResource>().is_ok()
         && env.register::<RequestCancellationResource>().is_ok()
         && env.register::<ClientResource>().is_ok()
+        && env.register::<StreamResource>().is_ok()
 }
 
 rustler::init!("Elixir.CloakedReq.Native", load = on_load);
@@ -637,6 +866,7 @@ mod tests {
             default_headers: true,
             insecure_skip_verify: false,
             max_body_size_bytes: None,
+            max_other_body_size_bytes: None,
             local_address: None,
         }
     }
@@ -913,6 +1143,7 @@ mod tests {
             default_headers: true,
             insecure_skip_verify: false,
             max_body_size_bytes: None,
+            max_other_body_size_bytes: None,
             local_address: None,
         };
 

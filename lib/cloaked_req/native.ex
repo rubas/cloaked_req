@@ -82,8 +82,42 @@ defmodule CloakedReq.Native do
     error in [ErlangError] -> {:error, Error.new(:nif_panic, Exception.message(error))}
   end
 
+  @doc """
+  Starts a request whose response body arrives in chunks. Takes the same arguments as `perform_request/4`, plus a
+  unique `token`.
+
+  The caller gets `{token, {:head, response_meta}}`. After that, each `next_chunk/1` brings one message:
+  `{token, {:data, chunk}}`, or `{token, :done}` at the end of the body. `{token, {:error, native_error}}` can take the
+  place of each message and is the last one. `to_error/1` converts its error.
+
+  The native task ends with the last message, on `close_stream/1`, when the caller dies, or when the BEAM
+  garbage-collects the stream.
+  """
+  @spec open_stream(map(), binary() | nil, reference(), reference() | nil, reference() | nil) ::
+          {:ok, reference()} | {:error, Error.t()}
+  def open_stream(payload, body, token, cookie_jar_ref, pool_ref) do
+    nif_open_stream(payload, body, token, cookie_jar_ref, pool_ref)
+  rescue
+    error in [ErlangError] -> {:error, Error.new(:nif_panic, Exception.message(error))}
+  end
+
+  @doc """
+  Asks a stream for its next message.
+  """
+  @spec next_chunk(reference()) :: :ok
+  def next_chunk(stream), do: nif_next_chunk(stream)
+
+  @doc """
+  Ends a stream. The native task sends no message after this returns.
+  """
+  @spec close_stream(reference()) :: :ok
+  def close_stream(stream), do: nif_close_stream(stream)
+
+  @doc """
+  Converts an error map of the NIF.
+  """
   @spec to_error(map()) :: Error.t()
-  defp to_error(%{"type" => type, "message" => message, "details" => details}) do
+  def to_error(%{"type" => type, "message" => message, "details" => details}) do
     type |> to_error_type() |> Error.new(message, details)
   end
 
@@ -96,4 +130,8 @@ defmodule CloakedReq.Native do
   defp nif_new_pool(_config), do: :erlang.nif_error(:nif_not_loaded)
 
   defp nif_perform_request(_payload, _body, _token, _cookie_jar_ref, _pool_ref), do: :erlang.nif_error(:nif_not_loaded)
+
+  defp nif_open_stream(_payload, _body, _token, _cookie_jar_ref, _pool_ref), do: :erlang.nif_error(:nif_not_loaded)
+  defp nif_next_chunk(_stream), do: :erlang.nif_error(:nif_not_loaded)
+  defp nif_close_stream(_stream), do: :erlang.nif_error(:nif_not_loaded)
 end

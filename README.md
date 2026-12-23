@@ -69,12 +69,13 @@ request =
 | `:pool`                 | `Pool.t()`                  | `nil`   | Dedicated client with its own connection pool |
 
 `:max_body_size` applies in both directions. The adapter rejects a larger request body before it sends it, and returns an
-error when a response body grows past the limit. It counts decompressed bytes.
+error when a response body grows past the limit. It counts decompressed bytes. A [stream](#response-streaming) has no
+limit unless you set one.
 
 Req's `:receive_timeout` (default 15 s) starts with the request. Until the response headers arrive, it is one window
 that does not reset. DNS, connect, TLS, and the upload of the request body all count against it, so a large upload on a
 slow link needs a larger value. After the headers, it limits each wait for the next body chunk, so a body that keeps
-arriving has no total limit.
+arriving has no total limit. The time in which you work on a chunk of a [stream](#response-streaming) doesn't count.
 
 ### Exact header sets
 
@@ -134,6 +135,44 @@ Req.new(url: "https://example.com")
 ### Errors and retries
 
 A timeout, a refused connection, or a closed connection returns `%Req.TransportError{}` with the reason `:timeout`, `:econnrefused`, or `:closed`, the same struct Req's own Finch adapter uses. Req's default `retry: :safe_transient` therefore retries it with the usual backoff. Every other failure, such as a TLS or DNS error, an invalid option, or a body over `:max_body_size`, returns `%CloakedReq.AdapterError{}` and is not retried.
+
+### Response streaming
+
+Req's `:into` option works as it does with Req's own Finch adapter:
+
+- `into: fun` calls `fun.({:data, chunk}, {req, resp})` for each chunk. Return `{:cont, {req, resp}}` for the next one or
+  `{:halt, {req, resp}}` to stop the download.
+- `into: collectable` collects a body with status 200, for example into `File.stream!("archive.zip")`. A body with any
+  other status ends up in `resp.body` as usual.
+- `into: :self` returns when the headers are there. `resp.body` is a `%Req.Response.Async{}`. Read it with `Enum`, or pass
+  the messages that your process gets to `Req.parse_message/2`.
+
+```elixir
+Req.new(url: "https://example.com/archive.zip")
+|> CloakedReq.attach(impersonate: :chrome_136)
+|> Req.get!(into: File.stream!("archive.zip"))
+```
+
+The adapter reads the next chunk only when you are done with the last one. So a slow consumer slows the server down, and
+the body doesn't pile up in memory. With `into: :self`, `Req.parse_message/2` asks for the next chunk. A process that
+matches the messages without it gets only the first one.
+
+- The chunks are decompressed, also a gzip body with several members. Their size says nothing about how the server sent
+  them.
+- `:max_body_size` limits a stream only when you set it. A body that a collectable doesn't get, because its status isn't
+  200, keeps the default of 10 MB.
+- The cookie jar stores the cookies of a response when its headers arrive, so also when you stop early.
+- The connection goes back to the pool at the end of the body. When you stop early, an HTTP/1.1 connection closes. An
+  HTTP/2 connection stays open.
+- Requests to one host share an HTTP/2 connection, and a stream that you don't read keeps its part of the flow control
+  window. With `:chrome_136`, three such streams block every other request on the connection. Give slow consumers a
+  [pool](#connection-pooling) of their own.
+- A stream that breaks off returns the same errors as any other request, and Req retries it. Then `fun` or the collectable
+  gets the body from the start again. After the headers, `into: :self` isn't retried: `Req.parse_message/2` returns
+  `{:error, exception}`, and `Enum` raises it.
+- The download stops when the calling process dies. Call `Req.cancel_async_response/1` for an `into: :self` response that
+  you don't read to the end. Otherwise it stops only when the response is garbage-collected, and one message can stay in
+  your mailbox.
 
 ### Cookie jar
 
@@ -216,6 +255,7 @@ The profiles come from `wreq-util 0.2.1`. Quote a profile atom that has a dot, f
 ## Limitations
 
 - **No HTTP/3 or QUIC.** wreq speaks HTTP/1.1 and HTTP/2 only, so QUIC transport fingerprinting (JA4QUIC) is out of reach. When you need it, look at the Go library [surf](https://github.com/enetx/surf), which fingerprints QUIC; reaching it from Elixir means a sidecar or Port instead of a NIF.
-- **No streaming.** The adapter rejects `into:`. The request body must be a binary or iodata, so a stream fails. A `form_multipart` body with a `File.Stream` is a stream.
+- **No request streaming.** The request body must be a binary or iodata, so a stream fails. A `form_multipart` body with a `File.Stream` is a stream.
+- **No trailers.** `resp.trailers` stays empty, and `into: :self` sends no trailers message.
 - **Do not set `compressed: true`.** The profile sends its own `accept-encoding`, and wreq decompresses the response. `compressed: true` replaces the profile header and breaks the fingerprint. `raw: true` still returns the decompressed body. It only turns off Req's decoding, so a JSON body stays a string.
 - **No Finch-only options.** `:inet6`, `:unix_socket`, and `:request_timeout` have no effect. Use `:receive_timeout` and `connect_options: [timeout: ...]` for timeouts.

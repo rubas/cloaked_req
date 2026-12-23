@@ -24,7 +24,7 @@ defmodule CloakedReq.Request do
   """
   @spec to_native_payload(Req.Request.t()) :: {:ok, {map(), binary() | nil}} | {:error, Error.t()}
   def to_native_payload(%Req.Request{} = request) do
-    with :ok <- validate_into(request),
+    with :ok <- validate_into(request.into),
          :ok <- validate_url(request.url),
          {:ok, max_body_size} <-
            normalize_max_body_size(get_option(request, :max_body_size, @default_max_body_size)),
@@ -45,19 +45,22 @@ defmodule CloakedReq.Request do
             receive_timeout_ms: receive_timeout,
             connect_timeout_ms: connect_options.timeout,
             proxy: connect_options.proxy,
-            max_body_size_bytes: max_body_size,
             local_address: local_address
           },
-          client_options
+          Map.merge(client_options, response_limits(request, max_body_size))
         ), body}}
     end
   end
 
-  @spec validate_into(Req.Request.t()) :: :ok | {:error, Error.t()}
-  defp validate_into(%Req.Request{into: nil}), do: :ok
+  @spec validate_into(term()) :: :ok | {:error, Error.t()}
+  defp validate_into(into) when into in [nil, :self] or is_function(into, 2), do: :ok
 
-  defp validate_into(%Req.Request{}) do
-    {:error, Error.new(:invalid_request, "streaming into is not supported by CloakedReq adapter")}
+  defp validate_into(into) do
+    if Collectable.impl_for(into) do
+      :ok
+    else
+      {:error, Error.new(:invalid_request, "into must be a 2-arity function, a collectable or :self")}
+    end
   end
 
   @spec validate_url(URI.t()) :: :ok | {:error, Error.t()}
@@ -78,6 +81,26 @@ defmodule CloakedReq.Request do
   @spec normalize_max_body_size(term()) :: {:ok, pos_integer() | nil} | {:error, Error.t()}
   defp normalize_max_body_size(:unlimited), do: {:ok, nil}
   defp normalize_max_body_size(value), do: normalize_positive_u64(value, "max_body_size", " or :unlimited")
+
+  # The default limit protects the memory of the caller. So it applies to a body that ends up in `response.body`, but not
+  # to one that `:into` takes in chunks. A limit that the caller sets applies to both.
+  @spec response_limits(Req.Request.t(), pos_integer() | nil) ::
+          %{max_body_size_bytes: pos_integer() | nil, max_other_body_size_bytes: pos_integer() | nil}
+  defp response_limits(request, max) do
+    streamed_max = if Req.Request.fetch_option(request, :max_body_size) == :error, do: nil, else: max
+
+    case request.into do
+      nil ->
+        %{max_body_size_bytes: max, max_other_body_size_bytes: max}
+
+      into when into == :self or is_function(into) ->
+        %{max_body_size_bytes: streamed_max, max_other_body_size_bytes: streamed_max}
+
+      # A collectable gets only a body with status 200.
+      _collectable ->
+        %{max_body_size_bytes: streamed_max, max_other_body_size_bytes: max}
+    end
+  end
 
   @spec normalize_body(term(), pos_integer() | nil) :: {:ok, nil | binary()} | {:error, Error.t()}
   defp normalize_body(nil, _max), do: {:ok, nil}

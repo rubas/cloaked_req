@@ -73,15 +73,14 @@ defmodule CloakedReq.AdapterTest do
     end
   end
 
-  test "adapter returns adapter error on unsupported request shape" do
-    request =
-      [url: "https://example.com", into: fn _chunk, acc -> {:cont, acc} end]
-      |> Req.new()
-      |> CloakedReq.attach()
+  test "adapter returns adapter error on an unsupported into" do
+    for into <- [:other, fn _data -> :ok end, 1] do
+      request = [url: "https://example.com", into: into] |> Req.new() |> CloakedReq.attach()
 
-    assert {^request, %AdapterError{} = exception} = CloakedReq.run(request)
-    assert exception.message == "invalid_request: streaming into is not supported by CloakedReq adapter"
-    assert %Error{type: :invalid_request} = exception.error
+      assert {^request, %AdapterError{} = exception} = CloakedReq.run(request)
+      assert exception.message == "invalid_request: into must be a 2-arity function, a collectable or :self"
+      assert %Error{type: :invalid_request} = exception.error
+    end
   end
 
   # -------------------------------------------------------------------

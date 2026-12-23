@@ -17,6 +17,10 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 - The first request blocked a BEAM scheduler for up to 10 ms while the NIF started its worker threads. They now start when the NIF loads.
 - The README said that `raw: true` has no effect. It turns off Req's decoding, so a JSON body stays a string.
 
+### Changed
+
+- The optional `rustler` dependency is now `>= 0.37.0` (was `~> 0.38.0`), so `cloaked_req` installs next to a package that needs another rustler version.
+
 ## [0.8.3] - 23.12.2026
 
 ### Changed

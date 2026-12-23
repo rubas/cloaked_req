@@ -25,9 +25,11 @@ The package downloads a precompiled NIF for these targets:
 
 The release checks each Linux NIF and fails when it needs a glibc newer than 2.34.
 
-On any other platform, for example Intel macOS or Alpine (musl), build the NIF from source:
+Build the NIF from source on any other platform, for example Intel macOS or Alpine (musl), or when you don't want the
+download:
 
-1. Add `{:rustler, "~> 0.38.0"}` to your deps.
+1. Add `{:rustler, ">= 0.37.0"}` to your deps. It is an optional dependency of `cloaked_req`, so Mix does not fetch it on
+   its own, and the build fails without it.
 2. Install Rust 1.98 or newer, a C and C++ compiler, cmake, libclang, and git.
 3. Set `CLOAKED_REQ_BUILD=1` when you compile. On musl, also set
    `RUSTFLAGS="-C target-feature=-crt-static"`. Without it, Rust cannot build the NIF as a shared

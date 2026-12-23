@@ -60,7 +60,7 @@ defmodule CloakedReq.MixProject do
   defp deps do
     [
       {:req, "~> 0.7"},
-      {:rustler, "~> 0.38.0", optional: true},
+      {:rustler, ">= 0.37.0", optional: true},
       {:rustler_precompiled, "~> 0.8"},
       {:credo, "~> 1.7.17", only: [:dev, :test], runtime: false},
       {:ex_slop, "~> 0.4", only: [:dev, :test], runtime: false},

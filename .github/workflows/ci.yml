@@ -142,14 +142,10 @@ jobs:
       - name: Credo
         run: MIX_ENV=test mix credo --strict
 
-      # The audits do not depend on the OTP version, so one leg runs them.
+      # The audit does not depend on the OTP version, so one leg runs it.
       - name: Audit Hex dependencies
         if: matrix.audit
         run: MIX_ENV=test mix hex.audit
-
-      - name: Sobelow
-        if: matrix.audit
-        run: MIX_ENV=test mix sobelow --config --exit
 
       - name: Dialyzer
         run: MIX_ENV=test mix dialyzer

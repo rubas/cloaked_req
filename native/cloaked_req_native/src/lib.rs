@@ -511,34 +511,49 @@ impl ResponseBody {
     }
 }
 
+/// What `gunzip` reads next.
+enum Gunzip<R> {
+    Start(R),
+    Member(GzipDecoder<R>),
+    End(R),
+}
+
 /// Decodes every member of a gzip body. An empty chunk stands for input without
 /// output, such as a gzip header, so that it restarts the receive timeout too.
 fn gunzip<R>(reader: R) -> impl Stream<Item = std::io::Result<Bytes>>
 where
     R: AsyncBufRead + Unpin,
 {
-    let start = (GzipDecoder::new(reader), true);
-    stream::try_unfold(start, |(mut decoder, first)| async move {
-        if first {
-            let has_body = !decoder.get_mut().fill_buf().await?.is_empty();
-            return Ok(has_body.then(|| (Bytes::new(), (decoder, false))));
-        }
-        let mut chunk = BytesMut::with_capacity(CHUNK_SIZE);
-        loop {
-            let Some(read) = decoder.read_buf(&mut chunk).now_or_never() else {
-                decoder.get_mut().fill_buf().await?;
-                return Ok(Some((Bytes::new(), (decoder, false))));
-            };
-            if read? > 0 {
-                return Ok(Some((chunk.freeze(), (decoder, false))));
+    stream::try_unfold(Gunzip::Start(reader), |state| async move {
+        let (chunk, next) = match state {
+            Gunzip::Start(mut reader) => {
+                if reader.fill_buf().await?.is_empty() {
+                    return Ok(None);
+                }
+                (Bytes::new(), Gunzip::Member(GzipDecoder::new(reader)))
             }
-            // Like browsers, ignore bytes after a member that start no other one.
-            let mut reader = decoder.into_inner();
-            if reader.fill_buf().await?.first() != Some(&0x1f) {
-                return Ok(None);
+            Gunzip::Member(mut decoder) => {
+                let mut chunk = BytesMut::with_capacity(CHUNK_SIZE);
+                let read = decoder.read_buf(&mut chunk).now_or_never();
+                let next = match read.transpose()? {
+                    Some(0) => Gunzip::End(decoder.into_inner()),
+                    Some(_) => Gunzip::Member(decoder),
+                    None => {
+                        decoder.get_mut().fill_buf().await?;
+                        Gunzip::Member(decoder)
+                    }
+                };
+                (chunk.freeze(), next)
             }
-            decoder = GzipDecoder::new(reader);
-        }
+            Gunzip::End(mut reader) => {
+                // Like browsers, ignore bytes after a member that start no other one.
+                if reader.fill_buf().await?.first() != Some(&0x1f) {
+                    return Ok(None);
+                }
+                (Bytes::new(), Gunzip::Member(GzipDecoder::new(reader)))
+            }
+        };
+        Ok(Some((chunk, next)))
     })
 }
 

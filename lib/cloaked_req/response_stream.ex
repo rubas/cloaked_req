@@ -16,9 +16,8 @@ defmodule CloakedReq.ResponseStream do
   alias CloakedReq.Response
   alias Req.Response.Async
 
-  # The steps of Req that repeat the request themselves.
-  @repeating_steps [&Req.Steps.retry/1, &Req.Steps.handle_http_digest/1]
-  @replaced_response :cloaked_req_replaced_response
+  # The key of the open async response in the `private` map of its request.
+  @open_stream :cloaked_req_open_stream
 
   @doc """
   Runs the request and streams its body to `request.into`.
@@ -26,8 +25,6 @@ defmodule CloakedReq.ResponseStream do
   @spec run(Req.Request.t(), map(), binary() | nil, reference() | nil, reference() | nil) ::
           {Req.Request.t(), Req.Response.t() | Exception.t()}
   def run(%Req.Request{} = request, payload, body, cookie_jar_ref, pool_ref) do
-    {replaced_response, request} = pop_in(request.private[@replaced_response])
-    cancel_async(replaced_response)
     token = make_ref()
 
     case Native.open_stream(payload, body, token, cookie_jar_ref, pool_ref) do
@@ -54,7 +51,7 @@ defmodule CloakedReq.ResponseStream do
       cancel_fun: &cancel(stream, &1)
     }
 
-    {cancel_dropped(request), %{response | body: async}}
+    {request |> Req.Request.put_private(@open_stream, async) |> cancel_dropped(), %{response | body: async}}
   end
 
   defp into(into, request, response, stream, token) do
@@ -139,9 +136,8 @@ defmodule CloakedReq.ResponseStream do
   end
 
   # Req drops an async response without a cancel when it retries, answers a digest challenge, gives up on redirects or
-  # raises for the status. A chunk would stay in the mailbox and the connection would stay open. So `run_step/2` cancels
-  # the response when a step fails or returns another one. For a step of Req that repeats the request, it puts the
-  # response into the request, and `run/5` cancels it before the new request starts.
+  # raises for the status. A chunk would stay in the mailbox and the connection would stay open. So `run_step/2` runs
+  # each response step and cancels the open response when the step fails or returns another one.
   defp cancel_dropped(request) do
     update_in(request.response_steps, fn steps ->
       Enum.map(steps, fn
@@ -154,28 +150,31 @@ defmodule CloakedReq.ResponseStream do
   @doc false
   @spec run_step({Req.Request.t(), Req.Response.t()}, (term() -> term()) | {module(), atom(), [term()]}) ::
           {Req.Request.t(), Req.Response.t() | Exception.t()}
-  def run_step({request, response}, step) do
-    request =
-      if step in @repeating_steps,
-        do: Req.Request.put_private(request, @replaced_response, response),
-        else: request
+  def run_step({request, _response} = state, step) do
+    old = request.private[@open_stream]
 
-    {request, result} = apply_step(step, {request, response})
-    if dropped?(result, response), do: cancel_async(response)
-    {%{request | private: Map.delete(request.private, @replaced_response)}, result}
-  catch
-    kind, reason ->
-      cancel_async(response)
-      :erlang.raise(kind, reason, __STACKTRACE__)
+    try do
+      {request, result} = apply_step(step, state)
+      open = open_stream(request, result)
+      cancel_replaced(old, open)
+      {Req.Request.put_private(request, @open_stream, open), result}
+    catch
+      kind, reason ->
+        cancel_replaced(old, nil)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
   end
 
   defp apply_step(step, state) when is_function(step, 1), do: step.(state)
   defp apply_step({module, function, args}, state), do: apply(module, function, [state | args])
 
-  # A step can also wrap the async body in a stream of its own, so any other body leaves the response alone.
-  defp dropped?(%Req.Response{body: %Async{ref: ref}}, %{body: %Async{ref: old_ref}}), do: ref != old_ref
-  defp dropped?(result, _response), do: is_exception(result)
+  # A step that repeats the request returns the request or the response of the new run. A step can also wrap the async
+  # body in a stream of its own, so any other body belongs to the stream of the request.
+  defp open_stream(_request, %Req.Response{body: %Async{} = async}), do: async
+  defp open_stream(request, %Req.Response{}), do: request.private[@open_stream]
+  defp open_stream(_request, _exception), do: nil
 
-  defp cancel_async(%{body: %Async{}} = response), do: Req.cancel_async_response(response)
-  defp cancel_async(_response), do: :ok
+  defp cancel_replaced(%Async{ref: ref}, %Async{ref: ref}), do: :ok
+  defp cancel_replaced(%Async{} = old, _open), do: old.cancel_fun.(old.ref)
+  defp cancel_replaced(nil, _open), do: :ok
 end

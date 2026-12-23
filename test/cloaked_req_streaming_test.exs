@@ -203,33 +203,39 @@ defmodule CloakedReq.StreamingTest do
           {"a digest challenge", "401 Unauthorized",
            [~s(www-authenticate: Digest realm="r", nonce="n", qop="auth"\r\n)], [auth: {:digest, "user:pass"}]}
         ] do
-      test "#{step} drops the body of the first response before it repeats the request" do
-        {:ok, state} = Agent.start_link(fn -> :first end)
-        test_pid = self()
-
-        url =
-          TestServer.serve(fn socket, _request ->
-            case Agent.get_and_update(state, &{&1, if(&1 == :first, do: :open, else: &1)}) do
-              :first ->
-                send_endless(socket, unquote(status), unquote(headers), test_pid)
-                Agent.update(state, fn :open -> :closed end)
-
-              _second ->
-                wait_until(fn -> Agent.get(state, & &1) == :closed end)
-                send_chunks(socket, ["arrived"])
-            end
-          end)
-
-        # The step of the user hides the new async body from the step that repeats the request.
+      test "#{step} drops the body of the first response, also when other steps wrap the async bodies" do
         wrap = fn {req, resp} -> {req, update_in(resp.body, &Stream.map(&1, fn data -> data end))} end
-        req = url |> new() |> Req.Request.append_response_steps(wrap: wrap)
 
-        assert {req, %Req.Response{status: 200} = resp} = Req.run(req, [into: :self] ++ unquote(options))
-        assert Enum.join(resp.body) == "arrived"
+        req =
+          unquote(status)
+          |> serve_endless_then_arrived(unquote(headers))
+          |> new()
+          |> Req.Request.prepend_response_steps(first: wrap)
+          |> Req.Request.append_response_steps(last: wrap)
+
+        resp = Req.request!(req, [into: :self] ++ unquote(options))
         assert_receive {:closed, _sent}, 5_000
+        assert Enum.join(resp.body) == "arrived"
         refute_stream_message()
-        refute Enum.any?(req.private, &match?({_key, %Req.Response{}}, &1))
       end
+    end
+
+    test "a step of the user that repeats the request drops the body of the first response" do
+      repeat = fn
+        {req, %Req.Response{status: 401}} -> {req, Req.request!(req)}
+        state -> state
+      end
+
+      req =
+        "401 Unauthorized"
+        |> serve_endless_then_arrived([])
+        |> new()
+        |> Req.Request.append_response_steps(repeat: repeat)
+
+      resp = Req.request!(req, into: :self)
+      assert_receive {:closed, _sent}, 5_000
+      assert Enum.join(resp.body) == "arrived"
+      refute_stream_message()
     end
 
     test "drops the body when a step ends the request with an error" do
@@ -317,12 +323,13 @@ defmodule CloakedReq.StreamingTest do
 
     test "starts again with each part of a gzip body, also when it decodes to nothing" do
       <<header::binary-size(10), start::binary-size(1), rest::binary>> = :zlib.gzip("body")
+      parts = [header, start, rest, header, start, rest]
 
       url =
         TestServer.serve(fn socket, _request ->
           send_head(socket, "200 OK", ["content-encoding: gzip\r\n"])
 
-          for part <- [header, start, rest] do
+          for part <- parts do
             Process.sleep(300)
             send_chunk(socket, part)
           end
@@ -331,8 +338,8 @@ defmodule CloakedReq.StreamingTest do
         end)
 
       req = url |> new() |> Req.merge(receive_timeout: 500)
-      assert {:ok, %Req.Response{body: "body"}} = Req.request(req)
-      assert {:ok, %Req.Response{body: ["body"]}} = Req.request(req, into: [])
+      assert {:ok, %Req.Response{body: "bodybody"}} = Req.request(req)
+      assert {:ok, %Req.Response{body: ["body", "body"]}} = Req.request(req, into: [])
     end
 
     test "leaves out the time in which the consumer works" do
@@ -491,16 +498,11 @@ defmodule CloakedReq.StreamingTest do
 
   # Waits for a message of the stream and leaves it in the mailbox.
   defp wait_for_message(ref) do
-    wait_until(fn ->
-      {:messages, messages} = Process.info(self(), :messages)
-      Enum.any?(messages, &match?({^ref, _message}, &1))
-    end)
-  end
+    {:messages, messages} = Process.info(self(), :messages)
 
-  defp wait_until(fun) do
-    if not fun.() do
+    if not Enum.any?(messages, &match?({^ref, _message}, &1)) do
       Process.sleep(10)
-      wait_until(fun)
+      wait_for_message(ref)
     end
   end
 
@@ -536,6 +538,18 @@ defmodule CloakedReq.StreamingTest do
   defp serve_endless(status \\ "200 OK", headers \\ []) do
     test_pid = self()
     TestServer.serve(fn socket, _request -> send_endless(socket, status, headers, test_pid) end)
+  end
+
+  # Answers the first request with an endless body and each later one with "arrived".
+  defp serve_endless_then_arrived(status, headers) do
+    requests = :atomics.new(1, [])
+    test_pid = self()
+
+    TestServer.serve(fn socket, _request ->
+      if :atomics.add_get(requests, 1, 1) == 1,
+        do: send_endless(socket, status, headers, test_pid),
+        else: send_chunks(socket, ["arrived"])
+    end)
   end
 
   defp send_endless(socket, status, headers, test_pid) do

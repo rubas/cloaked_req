@@ -8,7 +8,7 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Added
 
-- Response streaming with Req's `:into` option: a 2-arity function, a collectable or `:self`, with the rules of Req's Finch adapter. Before, the adapter returned `invalid_request` for each of them. The adapter reads a chunk only when the consumer is done with the last one, so a slow consumer slows the server down and the body doesn't pile up in memory. `:max_body_size` limits a stream only when you set it. The chunks are decompressed. The README has the details.
+- Response streaming with Req's `:into` option: a 2-arity function, a collectable or `:self`, with the rules of Req's Finch adapter. Before, the adapter returned `invalid_request` for each of them. A slow consumer slows the server down, so the body doesn't pile up in memory. `:max_body_size` limits a stream only when you set it. The chunks are decompressed. The README has the details.
 
 ### Changed
 

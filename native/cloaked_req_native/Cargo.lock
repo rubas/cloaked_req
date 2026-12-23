@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "cloaked_req_native"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-compression",
  "futures-util",

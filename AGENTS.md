@@ -37,7 +37,7 @@ crate.
 - A new build target goes into both the `targets:` list in `lib/cloaked_req/native.ex` and the build matrix in
   `.github/workflows/release.yml`. With only one of them, the release cannot load on that platform.
 - The README promises glibc 2.34 for the Linux NIFs. The glibc check in `.github/workflows/release.yml` holds that
-  floor, not the runner image (Ubuntu 22.04 ships glibc 2.35). The check fails when a NIF needs a newer glibc symbol or
-  `GLIBC_ABI_DT_RELR`, so a newer runner image fails it.
+  floor, not the build container (Ubuntu 22.04 ships glibc 2.35). The check fails when a NIF needs a newer glibc symbol or
+  `GLIBC_ABI_DT_RELR`, so a newer container image fails it.
 - A `wreq-util` bump changes the impersonation profiles. Regenerate the list in the README from the crate's `Profile`
   enum.

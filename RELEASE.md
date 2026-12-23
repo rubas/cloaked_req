@@ -47,7 +47,7 @@ After a fix in the code, the next push to `main` that changes `mix.exs` releases
 workflow cannot push to it. Thus you refresh the checksum file by hand, with a
 pull request.
 
-Use the workflow's manual dispatch only to re-run a release for the current version tag after fixing workflow issues. The dispatch builds the code at that tag and fails when the tag does not exist.
+Use the workflow's manual dispatch only to re-run a release for the current version tag after fixing workflow issues. The dispatch builds the code at that tag and fails when the tag does not exist. It keeps the assets that the release already has, because Hex pins the checksums of the published ones. To replace the assets of a failed run, delete them first, and only while the version is not on Hex.
 
 ## Hex Release
 

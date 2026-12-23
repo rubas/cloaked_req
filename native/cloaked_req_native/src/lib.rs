@@ -47,7 +47,7 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 });
 
 /// Sent when neither the request nor the profile has an `accept-encoding`. wreq
-/// would leave out gzip, because `build_client` turns its gzip decoder off.
+/// would leave out gzip, because it is built without its gzip decoder.
 const DEFAULT_ACCEPT_ENCODING: HeaderValue = HeaderValue::from_static("zstd,gzip,deflate,br");
 
 /// Cache key for a built `Client`. Proxy and source IP are applied per request
@@ -145,10 +145,6 @@ fn build_client(
     pool_idle_timeout_ms: Option<u64>,
 ) -> Result<Client, NativeError> {
     let mut builder = Client::builder()
-        // TODO(revert: wreq uses a tower-http release with tower-rs/tower-http#738):
-        // wreq drops every gzip member after the first one, so
-        // `read_body_with_limit` decodes gzip.
-        .gzip(false)
         .pool_max_idle_per_host(20)
         .connect_timeout(Duration::from_millis(connect_timeout_ms));
 
@@ -427,10 +423,11 @@ async fn execute_request_async(
         builder = builder.local_address(addr);
     }
 
-    let has_accept_encoding = request
-        .headers
-        .iter()
-        .any(|(name, _)| ACCEPT_ENCODING == name.as_str());
+    let needs_accept_encoding = !request.default_headers
+        && !request
+            .headers
+            .iter()
+            .any(|(name, _)| ACCEPT_ENCODING == name.as_str());
     for (name, value) in request.headers {
         builder = builder.header(name, value.0);
     }
@@ -440,9 +437,9 @@ async fn execute_request_async(
     // and its connections, as they do in a browser.
     if !request.default_headers {
         builder = builder.default_headers(false);
-        if !has_accept_encoding {
-            builder = builder.header(ACCEPT_ENCODING, DEFAULT_ACCEPT_ENCODING);
-        }
+    }
+    if needs_accept_encoding {
+        builder = builder.header(ACCEPT_ENCODING, DEFAULT_ACCEPT_ENCODING);
     }
 
     // wreq writes the listed headers first, in this order, and then the rest

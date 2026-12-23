@@ -1,4 +1,4 @@
-use rustler::types::binary::{Binary, NewBinary};
+use rustler::types::binary::NewBinary;
 use rustler::{Encoder, Env, NifMap, Term};
 use wreq::header::HeaderValue;
 
@@ -9,10 +9,7 @@ pub struct RawHeaderValue(pub HeaderValue);
 
 impl Encoder for RawHeaderValue {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        let bytes = self.0.as_bytes();
-        let mut binary = NewBinary::new(env, bytes.len());
-        binary.as_mut_slice().copy_from_slice(bytes);
-        Binary::from(binary).encode(env)
+        NewBinary::from_slice(env, self.0.as_bytes()).into()
     }
 }
 

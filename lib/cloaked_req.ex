@@ -88,13 +88,7 @@ defmodule CloakedReq do
       CloakedReq
   """
   @spec impersonate(Req.Request.t(), atom()) :: Req.Request.t()
-  def impersonate(%Req.Request{} = request, profile) do
-    request
-    |> register_options()
-    |> Req.Request.put_option(:impersonate, profile)
-    |> put_adapter()
-    |> use_profile_user_agent()
-  end
+  def impersonate(%Req.Request{} = request, profile), do: attach(request, impersonate: profile)
 
   @doc """
   Runs the request through the native transport. Req calls this as the adapter.

@@ -24,6 +24,15 @@ defmodule CloakedReq.E2ETest do
     assert raw =~ ~r/^GET \/ HTTP\/1\.1/
   end
 
+  test "a string method reaches the server" do
+    {url, server} = TestServer.start(response: TestServer.build_response(207, [], "ok"))
+
+    req = [url: url, method: "PROPFIND", retry: false] |> Req.new() |> CloakedReq.attach()
+
+    assert {:ok, %Req.Response{status: 207}} = Req.request(req)
+    assert TestServer.get_request(server) =~ ~r/^PROPFIND \/ HTTP\/1\.1/
+  end
+
   test "POST sends body and receives 201" do
     response = TestServer.build_response(201, [{"content-type", "text/plain"}], "created")
     {url, server} = TestServer.start(response: response)
@@ -116,6 +125,43 @@ defmodule CloakedReq.E2ETest do
     assert {:error, %AdapterError{} = error} = Req.request(req)
     assert error.error.type == :invalid_request
     assert error.error.message == "response body exceeds max_body_size"
+  end
+
+  describe "gzip response body" do
+    test "decodes every member and ignores the bytes after the last one" do
+      for tail <- ["", "\n", <<0, 0, 0>>] do
+        {:ok, resp} = request_gzip(:zlib.gzip("first;") <> :zlib.gzip("second;") <> tail)
+
+        assert resp.body == "first;second;"
+        assert Req.Response.get_header(resp, "content-encoding") == []
+        assert Req.Response.get_header(resp, "content-length") == []
+      end
+    end
+
+    test "decodes members that arrive in separate reads" do
+      parts = for _ <- 1..3, do: :crypto.strong_rand_bytes(200_000)
+
+      {:ok, resp} = parts |> Enum.map_join(&:zlib.gzip/1) |> request_gzip()
+      assert resp.body == IO.iodata_to_binary(parts)
+    end
+
+    test "max_body_size counts the decompressed bytes of all members" do
+      member = "x" |> String.duplicate(300) |> :zlib.gzip()
+      body = member <> member
+
+      assert {:ok, %Req.Response{}} = request_gzip(body, max_body_size: 600)
+      assert {:error, %AdapterError{error: error}} = request_gzip(body, max_body_size: 599)
+      assert error.message == "response body exceeds max_body_size"
+    end
+
+    test "a body cut off in a member returns Req.TransportError :closed" do
+      body = :zlib.gzip("first;") <> binary_part(:zlib.gzip("second;"), 0, 15)
+      assert {:error, %Req.TransportError{reason: :closed}} = request_gzip(body)
+    end
+
+    test "an empty body stays empty" do
+      assert {:ok, %Req.Response{body: ""}} = request_gzip("")
+    end
   end
 
   test "server delay past receive_timeout returns Req.TransportError :timeout" do
@@ -237,5 +283,12 @@ defmodule CloakedReq.E2ETest do
     assert resp.status == 200
 
     assert TestServer.get_peer_address(server) == {127, 0, 0, 2}
+  end
+
+  defp request_gzip(body, options \\ []) do
+    response = TestServer.build_response(200, [{"content-encoding", "gzip"}], body)
+    {url, _server} = TestServer.start(response: response)
+
+    [url: url, retry: false] |> Req.new() |> CloakedReq.attach(options) |> Req.request()
   end
 end

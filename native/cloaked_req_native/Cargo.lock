@@ -238,12 +238,13 @@ dependencies = [
 name = "cloaked_req_native"
 version = "0.8.3"
 dependencies = [
- "bytes",
+ "async-compression",
  "futures-util",
  "lru",
  "rustler",
  "serde_json",
  "tokio",
+ "tokio-util",
  "wreq",
  "wreq-proto",
  "wreq-util",

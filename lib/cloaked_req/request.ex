@@ -26,7 +26,6 @@ defmodule CloakedReq.Request do
   def to_native_payload(%Req.Request{} = request) do
     with :ok <- validate_into(request),
          :ok <- validate_url(request.url),
-         flat_headers = flatten_headers(request.headers),
          {:ok, max_body_size} <-
            normalize_max_body_size(get_option(request, :max_body_size, @default_max_body_size)),
          {:ok, body} <- normalize_body(request.body, max_body_size),
@@ -40,9 +39,9 @@ defmodule CloakedReq.Request do
       {:ok,
        {Map.merge(
           %{
-            method: request.method |> Atom.to_string() |> String.upcase(),
+            method: request.method |> to_string() |> String.upcase(),
             url: URI.to_string(request.url),
-            headers: flat_headers,
+            headers: Req.get_headers_list(request),
             receive_timeout_ms: receive_timeout,
             connect_timeout_ms: connect_options.timeout,
             proxy: connect_options.proxy,
@@ -62,7 +61,15 @@ defmodule CloakedReq.Request do
   end
 
   @spec validate_url(URI.t()) :: :ok | {:error, Error.t()}
-  defp validate_url(%URI{scheme: scheme, host: host}) when scheme in ["http", "https"] and is_binary(host), do: :ok
+  defp validate_url(%URI{scheme: scheme, host: host, path: path})
+       when scheme in ["http", "https"] and is_binary(host) do
+    # URI.to_string/1 raises on a host with a relative path.
+    if path in [nil, ""] or String.starts_with?(path, "/") do
+      :ok
+    else
+      {:error, Error.new(:invalid_request, "url path must start with a slash")}
+    end
+  end
 
   defp validate_url(_uri) do
     {:error, Error.new(:invalid_request, "url must be an absolute http(s) URL")}
@@ -86,11 +93,6 @@ defmodule CloakedReq.Request do
   rescue
     ArgumentError ->
       {:error, Error.new(:invalid_request, "request body must be binary or iodata")}
-  end
-
-  @spec flatten_headers(map()) :: [{String.t(), binary()}]
-  defp flatten_headers(headers) do
-    for {name, values} <- headers, value <- values, do: {name, value}
   end
 
   @doc """
@@ -280,7 +282,7 @@ defmodule CloakedReq.Request do
   # :inet.parse_address/1 accepts an IPv6 scope such as "%eth0" and drops it, so reject it here.
   defp normalize_local_address(value) when is_binary(value) do
     with false <- String.contains?(value, "%"),
-         {:ok, addr} <- value |> String.to_charlist() |> :inet.parse_address() do
+         {:ok, addr} <- value |> :binary.bin_to_list() |> :inet.parse_address() do
       ntoa_to_string(addr)
     else
       _ -> {:error, Error.new(:invalid_request, "local_address is not a valid IP address")}

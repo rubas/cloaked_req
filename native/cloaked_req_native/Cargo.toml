@@ -10,12 +10,13 @@ name = "cloaked_req_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-bytes = "1"
+async-compression = { version = "0.4.54", default-features = false, features = ["gzip", "tokio"] }
 futures-util = "0.3"
 lru = "0.19"
 rustler = { version = "0.39", default-features = false, features = ["derive", "serde"] }
 serde_json = "1"
-tokio = { version = "1", features = ["net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
 wreq = { version = "0.16.5", features = ["hickory-dns", "gzip", "brotli", "zstd", "deflate", "cookies-psl", "stream"] }
 wreq-proto = "0.2"
 wreq-util = { version = "0.2.1", features = ["emulation-serde", "emulation-compression"] }

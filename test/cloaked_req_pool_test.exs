@@ -136,6 +136,15 @@ defmodule CloakedReq.PoolTest do
     refute raw =~ "Firefox"
   end
 
+  test "a pool still rejects an unknown per-request impersonate" do
+    req =
+      [url: "http://127.0.0.1:1", retry: false]
+      |> Req.new()
+      |> CloakedReq.attach(pool: Pool.new!(), impersonate: :unknown_browser)
+
+    assert {:error, %AdapterError{error: %Error{message: "unknown emulation profile"}}} = Req.request(req)
+  end
+
   test "a pool composes with a cookie jar across requests" do
     jar = CloakedReq.CookieJar.new()
     {:ok, pool} = Pool.new(impersonate: :chrome_136)

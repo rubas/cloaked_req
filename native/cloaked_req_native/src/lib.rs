@@ -13,18 +13,23 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
+use async_compression::tokio::bufread::GzipDecoder;
 use error::NativeError;
 use futures_util::future::{AbortHandle, Abortable};
-use futures_util::{FutureExt, StreamExt};
+use futures_util::{FutureExt, TryStreamExt};
 use lru::LruCache;
 use request::{NativePoolConfig, NativeProxyConfig, NativeRequest};
 use response::{NativeResponseMeta, RawHeaderValue};
 use rustler::types::binary::{Binary, NewBinary};
 use rustler::{Encoder, Env, LocalPid, Monitor, OwnedEnv, ResourceArc, Term};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio_util::io::StreamReader;
 use wreq::cookie::Jar;
-use wreq::header::{HeaderMap, HeaderName, HeaderValue, OrigHeaderMap};
+use wreq::header::{
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue,
+    OrigHeaderMap,
+};
 use wreq::{Client, Method, Proxy};
 use wreq_util::Profile;
 
@@ -40,6 +45,10 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .build()
         .expect("tokio runtime must initialize")
 });
+
+/// Sent when neither the request nor the profile has an `accept-encoding`. wreq
+/// would leave out gzip, because `build_client` turns its gzip decoder off.
+const DEFAULT_ACCEPT_ENCODING: HeaderValue = HeaderValue::from_static("zstd,gzip,deflate,br");
 
 /// Cache key for a built `Client`. Proxy and source IP are applied per request
 /// (wreq's connection pool keys on both, so connections are never shared across
@@ -119,6 +128,16 @@ fn get_or_build_client(
     Ok(client)
 }
 
+fn parse_profile(name: &str) -> Result<Profile, NativeError> {
+    serde_json::from_value(Value::String(name.to_string())).map_err(|reason| {
+        NativeError::new(
+            "invalid_request",
+            "unknown emulation profile",
+            json!({"reason": reason.to_string(), "value": name}),
+        )
+    })
+}
+
 fn build_client(
     emulation: Option<&str>,
     insecure_skip_verify: bool,
@@ -126,6 +145,10 @@ fn build_client(
     pool_idle_timeout_ms: Option<u64>,
 ) -> Result<Client, NativeError> {
     let mut builder = Client::builder()
+        // TODO(revert: wreq uses a tower-http release with tower-rs/tower-http#738):
+        // wreq drops every gzip member after the first one, so
+        // `read_body_with_limit` decodes gzip.
+        .gzip(false)
         .pool_max_idle_per_host(20)
         .connect_timeout(Duration::from_millis(connect_timeout_ms));
 
@@ -134,16 +157,12 @@ fn build_client(
     }
 
     if let Some(profile_name) = emulation {
-        let profile: Profile = serde_json::from_value(Value::String(profile_name.to_string()))
-            .map_err(|reason| {
-                NativeError::new(
-                    "invalid_request",
-                    "unknown emulation profile",
-                    json!({"reason": reason.to_string(), "value": profile_name}),
-                )
-            })?;
-
-        builder = builder.emulation(profile);
+        builder = builder.emulation(parse_profile(profile_name)?);
+    } else {
+        builder = builder.default_headers(HeaderMap::from_iter([(
+            ACCEPT_ENCODING,
+            DEFAULT_ACCEPT_ENCODING,
+        )]));
     }
 
     if insecure_skip_verify {
@@ -302,51 +321,59 @@ fn panic_error(payload: &(dyn Any + Send)) -> NativeError {
 
 fn encode_request_result<'a>(
     env: Env<'a>,
-    result: Result<(NativeResponseMeta, Vec<Bytes>), NativeError>,
+    result: Result<(NativeResponseMeta, Vec<u8>), NativeError>,
 ) -> Term<'a> {
     match result {
-        Ok((meta, chunks)) => {
-            let mut body = NewBinary::new(env, chunks.iter().map(Bytes::len).sum());
-            let mut offset = 0;
-            for chunk in chunks {
-                body.as_mut_slice()[offset..offset + chunk.len()].copy_from_slice(&chunk);
-                offset += chunk.len();
-            }
-            (ok(), meta, Binary::from(body)).encode(env)
+        Ok((meta, body)) => {
+            let body: Term = NewBinary::from_slice(env, &body).into();
+            (ok(), meta, body).encode(env)
         }
         Err(native_error) => (error(), native_error).encode(env),
     }
 }
 
-/// Keeps the refcounted chunks wreq yields, so the copy into the BEAM binary
-/// is the only copy of the body.
+/// Copies the body into one buffer. A kept chunk would hold the whole read
+/// buffer it came in, so a body in small pieces would take many times its size.
 async fn read_body_with_limit(
     response: wreq::Response,
     max_size: Option<u64>,
-) -> Result<Vec<Bytes>, NativeError> {
-    let limit = max_size.unwrap_or(u64::MAX) as usize;
-    let mut size = 0;
-    let mut chunks = Vec::new();
-    let mut stream = response.bytes_stream();
+    gzip: bool,
+) -> Result<Vec<u8>, NativeError> {
+    let limit = max_size.unwrap_or(u64::MAX);
+    // One byte more tells a body at the limit from a body over it.
+    let read_limit = limit.saturating_add(1);
+    let mut reader = StreamReader::new(response.bytes_stream().map_err(std::io::Error::other));
+    let mut body = Vec::new();
 
-    while let Some(chunk) = stream
-        .next()
-        .await
-        .transpose()
-        .map_err(|reason| transport_error("failed to read response body", &reason))?
-    {
-        size += chunk.len();
-        if size > limit {
-            return Err(NativeError::new(
-                "invalid_request",
-                "response body exceeds max_body_size",
-                json!({"limit": limit}),
-            ));
+    if gzip {
+        let mut next_member = !reader.fill_buf().await.map_err(body_error)?.is_empty();
+        while next_member {
+            GzipDecoder::new(&mut reader)
+                .take(read_limit - body.len() as u64)
+                .read_to_end(&mut body)
+                .await
+                .map_err(body_error)?;
+            // Like browsers, ignore bytes after a member that start no other one.
+            next_member = body.len() as u64 <= limit
+                && reader.fill_buf().await.map_err(body_error)?.first() == Some(&0x1f);
         }
-        chunks.push(chunk);
+    } else {
+        reader
+            .take(read_limit)
+            .read_to_end(&mut body)
+            .await
+            .map_err(body_error)?;
     }
 
-    Ok(chunks)
+    if body.len() as u64 > limit {
+        return Err(NativeError::new(
+            "invalid_request",
+            "response body exceeds max_body_size",
+            json!({"limit": limit}),
+        ));
+    }
+
+    Ok(body)
 }
 
 async fn execute_request_async(
@@ -354,9 +381,14 @@ async fn execute_request_async(
     body: Option<Vec<u8>>,
     cookie_jar: Option<ResourceArc<CookieJarResource>>,
     pool: Option<ResourceArc<ClientResource>>,
-) -> Result<(NativeResponseMeta, Vec<Bytes>), NativeError> {
+) -> Result<(NativeResponseMeta, Vec<u8>), NativeError> {
     let client = match &pool {
-        Some(p) => p.client.clone(),
+        Some(p) => {
+            if let Some(name) = &request.emulation {
+                parse_profile(name)?;
+            }
+            p.client.clone()
+        }
         None => get_or_build_client(
             request.emulation.as_deref(),
             request.insecure_skip_verify,
@@ -395,8 +427,12 @@ async fn execute_request_async(
         builder = builder.local_address(addr);
     }
 
-    for (name, value) in &request.headers {
-        builder = builder.header(name.as_str(), value.0.as_slice());
+    let has_accept_encoding = request
+        .headers
+        .iter()
+        .any(|(name, _)| ACCEPT_ENCODING == name.as_str());
+    for (name, value) in request.headers {
+        builder = builder.header(name, value.0);
     }
 
     // The profile's default headers are the client's default headers. The
@@ -404,14 +440,17 @@ async fn execute_request_async(
     // and its connections, as they do in a browser.
     if !request.default_headers {
         builder = builder.default_headers(false);
+        if !has_accept_encoding {
+            builder = builder.header(ACCEPT_ENCODING, DEFAULT_ACCEPT_ENCODING);
+        }
     }
 
     // wreq writes the listed headers first, in this order, and then the rest
     // in the order they had.
-    if let Some(names) = &request.header_order {
+    if let Some(names) = request.header_order {
         let mut order = OrigHeaderMap::with_capacity(names.len());
         for name in names {
-            order.insert(name.clone());
+            order.insert(name);
         }
         builder = builder.orig_headers(order);
     }
@@ -439,15 +478,21 @@ async fn execute_request_async(
     })?;
 
     let status = response.status().as_u16();
+    let gzip = response
+        .headers()
+        .get(CONTENT_ENCODING)
+        .is_some_and(|encoding| encoding == "gzip");
+    // Both describe the encoded body. wreq drops them for the encodings it decodes.
     let headers = response
         .headers()
         .iter()
+        .filter(|(name, _)| !gzip || (*name != CONTENT_ENCODING && *name != CONTENT_LENGTH))
         .map(|(name, value)| (name.as_str().to_owned(), RawHeaderValue(value.clone())))
         .collect::<Vec<_>>();
 
-    let body_bytes = read_body_with_limit(response, request.max_body_size_bytes).await?;
+    let body = read_body_with_limit(response, request.max_body_size_bytes, gzip).await?;
 
-    Ok((NativeResponseMeta { status, headers }, body_bytes))
+    Ok((NativeResponseMeta { status, headers }, body))
 }
 
 #[cfg(test)]
@@ -457,12 +502,21 @@ fn execute_request(
     cookie_jar: Option<ResourceArc<CookieJarResource>>,
     pool: Option<ResourceArc<ClientResource>>,
 ) -> Result<(NativeResponseMeta, Vec<u8>), NativeError> {
-    RUNTIME
-        .block_on(execute_request_async(request, body, cookie_jar, pool))
-        .map(|(meta, chunks)| (meta, chunks.concat()))
+    RUNTIME.block_on(execute_request_async(request, body, cookie_jar, pool))
 }
 
-fn transport_error(message: &'static str, reason: &wreq::Error) -> NativeError {
+fn body_error(reason: std::io::Error) -> NativeError {
+    let message = "failed to read response body";
+    match reason.downcast::<wreq::Error>() {
+        Ok(reason) => transport_error(message, &reason),
+        Err(reason) => transport_error(message, &reason),
+    }
+}
+
+fn transport_error(
+    message: &'static str,
+    reason: &(dyn std::error::Error + 'static),
+) -> NativeError {
     let mut details = json!({"reason": reason.to_string(), "debug": format!("{reason:?}")});
     if let Some(kind) = transport_error_kind(reason) {
         details["kind"] = json!(kind);
@@ -473,14 +527,17 @@ fn transport_error(message: &'static str, reason: &wreq::Error) -> NativeError {
 /// Names the failure classes Req retries under `retry: :safe_transient`:
 /// `timeout`, `econnrefused` and `closed`, the reasons `Req.TransportError`
 /// carries for the Finch adapter. Anything else stays unclassified.
-fn transport_error_kind(error: &wreq::Error) -> Option<&'static str> {
+fn transport_error_kind(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
     use std::io::ErrorKind;
 
-    if error.is_timeout() {
+    if error
+        .downcast_ref::<wreq::Error>()
+        .is_some_and(wreq::Error::is_timeout)
+    {
         return Some("timeout");
     }
 
-    let mut source = std::error::Error::source(error);
+    let mut source = Some(error);
     while let Some(err) = source {
         if let Some(proto) = err.downcast_ref::<wreq_proto::Error>()
             && (proto.is_incomplete_message() || proto.is_closed())
@@ -504,6 +561,10 @@ fn transport_error_kind(error: &wreq::Error) -> Option<&'static str> {
 }
 
 fn on_load(env: Env, _info: Term) -> bool {
+    // Starting one worker thread per core takes milliseconds, which the first
+    // request would spend on a normal scheduler.
+    LazyLock::force(&RUNTIME);
+
     env.register::<CookieJarResource>().is_ok()
         && env.register::<RequestCancellationResource>().is_ok()
         && env.register::<ClientResource>().is_ok()

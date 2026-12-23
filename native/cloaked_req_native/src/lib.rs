@@ -1,3 +1,8 @@
+// Only the stand-ins of the tests need unsafe code.
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
+#[cfg(all(test, target_os = "linux"))]
+mod enif_stubs;
 mod error;
 mod request;
 mod response;

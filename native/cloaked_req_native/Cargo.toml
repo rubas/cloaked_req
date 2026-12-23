@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 bytes = "1"
 futures-util = "0.3"
 lru = "0.19"
-rustler = { version = "0.38", default-features = false, features = ["derive", "serde"] }
+rustler = { version = "0.39", default-features = false, features = ["derive", "serde"] }
 serde_json = "1"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "time"] }
 wreq = { version = "0.16.5", features = ["hickory-dns", "gzip", "brotli", "zstd", "deflate", "cookies-psl", "stream"] }
@@ -21,7 +21,7 @@ wreq-proto = "0.2"
 wreq-util = { version = "0.2.1", features = ["emulation-serde", "emulation-compression"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [features]
 default = ["nif_version_2_17"]

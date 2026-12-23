@@ -20,6 +20,12 @@ defmodule CloakedReq.ResponseStream do
   @open_stream :cloaked_req_open_stream
 
   @doc """
+  Forgets the open stream of an earlier run of the request, so that this run doesn't close it.
+  """
+  @spec forget(Req.Request.t()) :: Req.Request.t()
+  def forget(%Req.Request{} = request), do: update_in(request.private, &Map.delete(&1, @open_stream))
+
+  @doc """
   Runs the request and streams its body to `request.into`.
   """
   @spec run(Req.Request.t(), map(), binary() | nil, reference() | nil, reference() | nil) ::

@@ -175,8 +175,8 @@ In each form, a slow consumer slows the server down, and the body doesn't pile u
   gets the body from the start again. After the headers, `into: :self` isn't retried: `Req.parse_message/2` returns
   `{:error, exception}`, and `Enum` raises it.
 - The download stops when the calling process dies. Call `Req.cancel_async_response/1` for an `into: :self` response that
-  you don't read to the end. Otherwise it stops only when the response is garbage-collected, and one message can stay in
-  your mailbox.
+  you don't read to the end. Otherwise it stops only when nothing references the response, or the request that
+  `Req.run/2` returns with it, and one message can stay in your mailbox.
 
 ### Cookie jar
 

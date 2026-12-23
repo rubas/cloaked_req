@@ -109,6 +109,7 @@ defmodule CloakedReq do
   """
   @spec run(Req.Request.t()) :: {Req.Request.t(), Req.Response.t() | Exception.t()}
   def run(%Req.Request{} = request) do
+    request = ResponseStream.forget(request)
     jar = Req.Request.get_option(request, :cookie_jar, nil)
     pool = Req.Request.get_option(request, :pool, nil)
 

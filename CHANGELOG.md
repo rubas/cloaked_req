@@ -12,7 +12,7 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Changed
 
-- A gzip body over HTTP/2 decodes about four times as fast. A local 200 MB body took 5.7 s and now takes 1.2 s.
+- A gzip body over HTTP/2 decodes about four times as fast. A local 200 MB body took 4.9 s and now takes 1.2 s.
 
 ## [0.8.4] - 23.12.2026
 

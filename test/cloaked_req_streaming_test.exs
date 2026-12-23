@@ -257,6 +257,19 @@ defmodule CloakedReq.StreamingTest do
       assert Enum.join(Req.request!(req, into: :self).body) == "ONETWO"
     end
 
+    test "a failed request that a step sends of its own leaves the response open" do
+      invalid_json = serve_chunks(["{"], headers: ["content-type: application/json\r\n"])
+
+      step = fn {req, resp} ->
+        assert {:error, _decode_error} = Req.request(req, url: invalid_json, into: nil)
+        {req, resp}
+      end
+
+      req = ["one", "two"] |> serve_chunks() |> new() |> Req.Request.append_response_steps(step: step)
+      resp = Req.request!(req, into: :self)
+      assert receive_body(resp) == "onetwo"
+    end
+
     test "the native task stops when nothing references the response" do
       url = serve_endless()
 

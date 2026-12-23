@@ -159,6 +159,9 @@ A function or a collectable gets the next chunk only when it is done with the la
 chunk and ask for the next one. So the stream also times out when the server sends nothing for that long while you work.
 A process that matches the messages without `Req.parse_message/2` gets only the first one.
 
+With Req 0.8, `Req.stream/4` passes each decoded chunk to a function. Unlike `:into`, it keeps the default limit of
+10 MB, so pass `max_body_size: :unlimited` for a larger body.
+
 In each form, a slow consumer slows the server down, and the body doesn't pile up in memory.
 
 - The chunks are decompressed, also a gzip body with several members. Their size says nothing about how the server sent

@@ -4,7 +4,8 @@ defmodule CloakedReq do
 
   - `attach/2`: set adapter and merge options
   - `impersonate/2`: set browser profile
-  - `run/1`: adapter entry point, called by Req
+  - `run/1`: adapter entry point of Req 0.7
+  - `stream/4`: adapter entry point of Req 0.8
   """
 
   alias CloakedReq.CookieJar
@@ -97,7 +98,7 @@ defmodule CloakedReq do
   def impersonate(%Req.Request{} = request, profile), do: attach(request, impersonate: profile)
 
   @doc """
-  Runs the request through the native transport. Req calls this as the adapter.
+  Runs the request through the native transport. Req 0.7 calls this as the adapter.
 
   A timeout, a refused connection, or a closed connection returns
   `%Req.TransportError{}` with the reason `:timeout`, `:econnrefused`, or
@@ -110,17 +111,40 @@ defmodule CloakedReq do
   @spec run(Req.Request.t()) :: {Req.Request.t(), Req.Response.t() | Exception.t()}
   def run(%Req.Request{} = request) do
     request = ResponseStream.forget(request)
+
+    case native_arguments(request) do
+      {:ok, {payload, body, jar_ref, pool_ref}} -> perform(request, payload, body, jar_ref, pool_ref)
+      {:error, error} -> {request, Error.to_exception(error)}
+    end
+  end
+
+  @doc """
+  Runs the request through the native transport. Req 0.8 calls this as the adapter.
+
+  `fun` gets the status, the headers and each chunk of the body. The errors are those of `run/1`.
+  """
+  @spec stream(Req.Request.t(), acc, event_fun, state) :: {tag, Req.Response.t(), acc, state}
+        when acc: term(),
+             state: term(),
+             tag: :ok | :halt | {:error, Exception.t()},
+             event_fun: (event :: {atom(), term()}, Req.Response.t(), acc, state -> {tag, Req.Response.t(), acc, state})
+  def stream(%Req.Request{} = request, acc, fun, state) when is_function(fun, 4) do
+    case native_arguments(request) do
+      {:ok, arguments} -> ResponseStream.stream(request, arguments, acc, fun, state)
+      {:error, error} -> ResponseStream.failed(request, Error.to_exception(error), acc, state)
+    end
+  end
+
+  @spec native_arguments(Req.Request.t()) ::
+          {:ok, {map(), binary() | nil, reference() | nil, reference() | nil}} | {:error, Error.t()}
+  defp native_arguments(request) do
     jar = Req.Request.get_option(request, :cookie_jar, nil)
     pool = Req.Request.get_option(request, :pool, nil)
 
     with :ok <- validate_cookie_jar(jar),
          :ok <- validate_pool(pool),
-         jar_ref = if(jar, do: jar.ref),
-         pool_ref = if(pool, do: pool.ref),
          {:ok, {payload, body}} <- Request.to_native_payload(request) do
-      perform(request, payload, body, jar_ref, pool_ref)
-    else
-      {:error, %Error{} = error} -> {request, Error.to_exception(error)}
+      {:ok, {payload, body, if(jar, do: jar.ref), if(pool, do: pool.ref)}}
     end
   end
 

@@ -6,6 +6,10 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ## [Unreleased]
 
+### Fixed
+
+- With Req 0.8, every request failed with `function CloakedReq.stream/4 is undefined or private`. The adapter now works with both Req 0.7 and 0.8, including `Req.stream/4` on 0.8. The Req requirement is now `~> 0.7.0 or ~> 0.8.0` (was `~> 0.7`).
+
 ## [0.9.0] - 23.12.2026
 
 ### Added

@@ -475,6 +475,88 @@ defmodule CloakedReq.StreamingTest do
     end
   end
 
+  # Calls the adapter as Req 0.8 does, so these tests also run on Req 0.7.
+  describe "stream/4" do
+    test "passes the status, the headers and each chunk to the function" do
+      req = ["one", "two"] |> serve_chunks(status: 404) |> new()
+
+      collect = fn event, resp, acc, state -> {:ok, resp, [event | acc], state + 1} end
+      assert {:ok, resp, events, count} = CloakedReq.stream(req, [], collect, 0)
+
+      assert [{:status, 404}, {:headers, headers} | data] = Enum.reverse(events)
+      assert {"x-kind", "stream"} in headers
+      assert Enum.map_join(data, fn {:data, chunk} -> chunk end) == "onetwo"
+      assert count == length(events)
+      assert %{status: 404, headers: %{"x-kind" => ["stream"]}, body: nil, request: ^req} = resp
+      refute_stream_message()
+    end
+
+    test "a function that stops at any event ends the download" do
+      for event <- [:status, :headers, :data], tag <- [:halt, {:error, %RuntimeError{}}], into <- [nil, :self] do
+        req = %{new(serve_endless()) | into: into}
+
+        stop = fn {name, _value}, resp, acc, state ->
+          {if(name == event, do: tag, else: :ok), resp, [name | acc], state}
+        end
+
+        # Req reads the body of `into: :self` itself, so the function gets no chunk of it.
+        if {into, event} != {:self, :data} do
+          assert run_without_gc(fn ->
+                   assert {^tag, %Req.Response{}, [^event | _earlier], :state} =
+                            CloakedReq.stream(req, [], stop, :state)
+
+                   refute_stream_message()
+                 end) == :ok
+
+          assert_receive {:closed, _sent}, 5_000
+        end
+      end
+    end
+
+    test "an exception in the function closes the connection" do
+      req = new(serve_endless())
+
+      raise_on_data = fn {name, _value}, resp, acc, state ->
+        if name == :data, do: raise("boom"), else: {:ok, resp, acc, state}
+      end
+
+      assert run_without_gc(fn ->
+               assert_raise RuntimeError, "boom", fn -> CloakedReq.stream(req, nil, raise_on_data, nil) end
+               refute_stream_message()
+             end) == :ok
+
+      assert_receive {:closed, _sent}, 5_000
+    end
+
+    test "returns the response of into: :self after the headers" do
+      req = %{new(serve_chunks(["one", "two"])) | into: :self}
+      pass = fn _event, resp, acc, state -> {:ok, resp, acc, state} end
+
+      assert {:ok, %Req.Response{status: 200, body: %Async{}} = resp, nil, nil} = CloakedReq.stream(req, nil, pass, nil)
+      assert receive_body(resp) == "onetwo"
+      refute_stream_message()
+    end
+
+    test "returns the errors of the adapter with the accumulator" do
+      pass = fn {name, _value}, resp, acc, state -> {:ok, resp, [name | acc], state} end
+
+      assert {{:error, %Req.TransportError{reason: :closed}}, %Req.Response{status: 200}, [:data, :headers, :status],
+              []} =
+               "partial" |> serve_broken() |> new() |> CloakedReq.stream([], pass, [])
+
+      {:ok, listen} = :gen_tcp.listen(0, [])
+      {:ok, port} = :inet.port(listen)
+      :ok = :gen_tcp.close(listen)
+      req = new("http://127.0.0.1:#{port}/")
+
+      assert {{:error, %Req.TransportError{reason: :econnrefused}}, %{status: nil, request: ^req}, [], []} =
+               CloakedReq.stream(req, [], pass, [])
+
+      req = new("http://127.0.0.1:#{port}/", max_body_size: 0)
+      assert {{:error, %AdapterError{}}, %{status: nil, request: ^req}, [], []} = CloakedReq.stream(req, [], pass, [])
+    end
+  end
+
   # --- Requests ---
 
   defp new(url, options \\ []) do

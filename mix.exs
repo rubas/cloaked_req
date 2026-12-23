@@ -1,7 +1,7 @@
 defmodule CloakedReq.MixProject do
   use Mix.Project
 
-  @version "0.8.3"
+  @version "0.8.4"
 
   @spec project() :: keyword()
   def project do

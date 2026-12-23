@@ -120,6 +120,17 @@ defmodule CloakedReq.StreamingTest do
       assert_received {:collector, :halt}
       refute_received {:collector, :done}
     end
+
+    test "halts a collector that raises" do
+      req = ["one", "two"] |> serve_chunks() |> new()
+      collectable = %{recorder() | raise?: true}
+
+      assert_raise RuntimeError, "collector failed", fn -> Req.request(req, into: collectable) end
+      assert_received {:collector, {:cont, _data}}
+      assert_received {:collector, :halt}
+      refute_received {:collector, _command}
+      refute_stream_message()
+    end
   end
 
   describe "into: :self" do
@@ -186,23 +197,39 @@ defmodule CloakedReq.StreamingTest do
       refute_stream_message()
     end
 
-    test "retries and drops the body of the first response" do
-      {:ok, attempts} = Agent.start_link(fn -> 0 end)
-      test_pid = self()
+    for {step, status, headers, options} <- [
+          {"a retry", "503 Service Unavailable", [],
+           [retry: :safe_transient, retry_delay: 0, max_retries: 1, retry_log_level: false]},
+          {"a digest challenge", "401 Unauthorized",
+           [~s(www-authenticate: Digest realm="r", nonce="n", qop="auth"\r\n)], [auth: {:digest, "user:pass"}]}
+        ] do
+      test "#{step} drops the body of the first response before it repeats the request" do
+        {:ok, state} = Agent.start_link(fn -> :first end)
+        test_pid = self()
 
-      url =
-        TestServer.serve(fn socket, _request ->
-          case Agent.get_and_update(attempts, &{&1, &1 + 1}) do
-            0 -> send_endless(socket, "503 Service Unavailable", [], test_pid)
-            1 -> send_chunks(socket, ["arrived"])
-          end
-        end)
+        url =
+          TestServer.serve(fn socket, _request ->
+            case Agent.get_and_update(state, &{&1, if(&1 == :first, do: :open, else: &1)}) do
+              :first ->
+                send_endless(socket, unquote(status), unquote(headers), test_pid)
+                Agent.update(state, fn :open -> :closed end)
 
-      resp = url |> new() |> Req.request!(into: :self, retry: :safe_transient, retry_delay: 0, retry_log_level: false)
-      assert_receive {:closed, _sent}, 5_000
-      assert resp.status == 200
-      assert Enum.join(resp.body) == "arrived"
-      refute_stream_message()
+              _second ->
+                wait_until(fn -> Agent.get(state, & &1) == :closed end)
+                send_chunks(socket, ["arrived"])
+            end
+          end)
+
+        # The step of the user hides the new async body from the step that repeats the request.
+        wrap = fn {req, resp} -> {req, update_in(resp.body, &Stream.map(&1, fn data -> data end))} end
+        req = url |> new() |> Req.Request.append_response_steps(wrap: wrap)
+
+        assert {req, %Req.Response{status: 200} = resp} = Req.run(req, [into: :self] ++ unquote(options))
+        assert Enum.join(resp.body) == "arrived"
+        assert_receive {:closed, _sent}, 5_000
+        refute_stream_message()
+        refute Enum.any?(req.private, &match?({_key, %Req.Response{}}, &1))
+      end
     end
 
     test "drops the body when a step ends the request with an error" do
@@ -288,6 +315,26 @@ defmodule CloakedReq.StreamingTest do
       assert {:error, %Req.TransportError{reason: :timeout}} = next_message(resp)
     end
 
+    test "starts again with each part of a gzip body, also when it decodes to nothing" do
+      <<header::binary-size(10), start::binary-size(1), rest::binary>> = :zlib.gzip("body")
+
+      url =
+        TestServer.serve(fn socket, _request ->
+          send_head(socket, "200 OK", ["content-encoding: gzip\r\n"])
+
+          for part <- [header, start, rest] do
+            Process.sleep(300)
+            send_chunk(socket, part)
+          end
+
+          send_end(socket)
+        end)
+
+      req = url |> new() |> Req.merge(receive_timeout: 500)
+      assert {:ok, %Req.Response{body: "body"}} = Req.request(req)
+      assert {:ok, %Req.Response{body: ["body"]}} = Req.request(req, into: [])
+    end
+
     test "leaves out the time in which the consumer works" do
       # Without its last bytes, the gzip decoder returns what it has and waits for more input.
       gzip = :zlib.gzip("onetwo")
@@ -346,7 +393,7 @@ defmodule CloakedReq.StreamingTest do
 
   test "every member of a gzip body reaches the consumer decoded" do
     body = Enum.map_join(1..3, &:zlib.gzip("member #{&1};")) <> "trailing bytes"
-    url = serve_chunks(for(<<byte <- body>>, do: <<byte>>), headers: ["content-encoding: gzip\r\n"])
+    url = serve_chunks(for(<<byte <- body>>, do: <<byte>>), headers: ["content-encoding: GZip\r\n"])
 
     assert {:ok, %Req.Response{} = resp} = url |> new() |> Req.request(into: [])
     assert IO.iodata_to_binary(resp.body) == "member 1;member 2;member 3;"
@@ -444,11 +491,16 @@ defmodule CloakedReq.StreamingTest do
 
   # Waits for a message of the stream and leaves it in the mailbox.
   defp wait_for_message(ref) do
-    {:messages, messages} = Process.info(self(), :messages)
+    wait_until(fn ->
+      {:messages, messages} = Process.info(self(), :messages)
+      Enum.any?(messages, &match?({^ref, _message}, &1))
+    end)
+  end
 
-    if not Enum.any?(messages, &match?({^ref, _message}, &1)) do
+  defp wait_until(fun) do
+    if not fun.() do
       Process.sleep(10)
-      wait_for_message(ref)
+      wait_until(fun)
     end
   end
 

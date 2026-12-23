@@ -16,12 +16,18 @@ defmodule CloakedReq.ResponseStream do
   alias CloakedReq.Response
   alias Req.Response.Async
 
+  # The steps of Req that repeat the request themselves.
+  @repeating_steps [&Req.Steps.retry/1, &Req.Steps.handle_http_digest/1]
+  @replaced_response :cloaked_req_replaced_response
+
   @doc """
   Runs the request and streams its body to `request.into`.
   """
   @spec run(Req.Request.t(), map(), binary() | nil, reference() | nil, reference() | nil) ::
           {Req.Request.t(), Req.Response.t() | Exception.t()}
   def run(%Req.Request{} = request, payload, body, cookie_jar_ref, pool_ref) do
+    {replaced_response, request} = pop_in(request.private[@replaced_response])
+    cancel_async(replaced_response)
     token = make_ref()
 
     case Native.open_stream(payload, body, token, cookie_jar_ref, pool_ref) do
@@ -68,7 +74,18 @@ defmodule CloakedReq.ResponseStream do
     target = if response.status == 200, do: collectable, else: ""
     {acc, collector} = Collectable.into(target)
 
-    case reduce(stream, token, acc, fn {:data, data}, acc -> {:cont, collector.(acc, {:cont, data})} end) do
+    # Like `Enum.into/2`, lets a collector that raises clean up, for example close its file.
+    push = fn {:data, data}, acc ->
+      try do
+        {:cont, collector.(acc, {:cont, data})}
+      catch
+        kind, reason ->
+          collector.(acc, :halt)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+    end
+
+    case reduce(stream, token, acc, push) do
       {:ok, acc} ->
         {request, %{response | body: collector.(acc, :done)}}
 
@@ -122,7 +139,9 @@ defmodule CloakedReq.ResponseStream do
   end
 
   # Req drops an async response without a cancel when it retries, answers a digest challenge, gives up on redirects or
-  # raises for the status. A chunk would stay in the mailbox and the connection would stay open.
+  # raises for the status. A chunk would stay in the mailbox and the connection would stay open. So `run_step/2` cancels
+  # the response when a step fails or returns another one. For a step of Req that repeats the request, it puts the
+  # response into the request, and `run/5` cancels it before the new request starts.
   defp cancel_dropped(request) do
     update_in(request.response_steps, fn steps ->
       Enum.map(steps, fn
@@ -135,10 +154,15 @@ defmodule CloakedReq.ResponseStream do
   @doc false
   @spec run_step({Req.Request.t(), Req.Response.t()}, (term() -> term()) | {module(), atom(), [term()]}) ::
           {Req.Request.t(), Req.Response.t() | Exception.t()}
-  def run_step({_request, response} = state, step) do
-    result = apply_step(step, state)
+  def run_step({request, response}, step) do
+    request =
+      if step in @repeating_steps,
+        do: Req.Request.put_private(request, @replaced_response, response),
+        else: request
+
+    {request, result} = apply_step(step, {request, response})
     if dropped?(result, response), do: cancel_async(response)
-    result
+    {%{request | private: Map.delete(request.private, @replaced_response)}, result}
   catch
     kind, reason ->
       cancel_async(response)
@@ -149,8 +173,8 @@ defmodule CloakedReq.ResponseStream do
   defp apply_step({module, function, args}, state), do: apply(module, function, [state | args])
 
   # A step can also wrap the async body in a stream of its own, so any other body leaves the response alone.
-  defp dropped?({_request, %Req.Response{body: %Async{ref: ref}}}, %{body: %Async{ref: old_ref}}), do: ref != old_ref
-  defp dropped?({_request, result}, _response), do: is_exception(result)
+  defp dropped?(%Req.Response{body: %Async{ref: ref}}, %{body: %Async{ref: old_ref}}), do: ref != old_ref
+  defp dropped?(result, _response), do: is_exception(result)
 
   defp cancel_async(%{body: %Async{}} = response), do: Req.cancel_async_response(response)
   defp cancel_async(_response), do: :ok

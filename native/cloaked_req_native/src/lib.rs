@@ -111,34 +111,37 @@ impl rustler::Resource for RequestCancellationResource {
 /// 4 KB at a time, so one message for each read would cost more than the copy.
 const CHUNK_SIZE: usize = 64 * 1024;
 
-/// The Elixir side of a streamed response.
-///
-/// The task holds no reference to this resource. So the stream also ends when
-/// the BEAM garbage-collects a response that nobody reads.
-struct StreamResource {
+/// What Elixir and the task of a streamed response share.
+struct StreamControl {
     /// Holds one permit at most: Elixir asks for one chunk at a time.
-    demand: Arc<Notify>,
+    demand: Notify,
     /// The lock keeps a message from leaving after `close` returned.
-    task: Arc<Mutex<AbortHandle>>,
+    task: Mutex<AbortHandle>,
 }
 
-impl StreamResource {
+impl StreamControl {
     fn close(&self) {
         self.task.lock().unwrap_or_else(|e| e.into_inner()).abort();
     }
 }
 
+/// The Elixir side of a streamed response.
+///
+/// The task holds no reference to this resource. So the stream also ends when
+/// the BEAM garbage-collects a response that nobody reads.
+struct StreamResource(Arc<StreamControl>);
+
 impl rustler::Resource for StreamResource {
     const IMPLEMENTS_DOWN: bool = true;
 
     fn down<'a>(&'a self, _env: Env<'a>, _pid: LocalPid, _monitor: Monitor) {
-        self.close();
+        self.0.close();
     }
 }
 
 impl Drop for StreamResource {
     fn drop(&mut self) {
-        self.close();
+        self.0.close();
     }
 }
 
@@ -148,12 +151,12 @@ struct StreamSender {
     token_env: OwnedEnv,
     token: SavedTerm,
     message_env: OwnedEnv,
-    task: Arc<Mutex<AbortHandle>>,
+    control: Arc<StreamControl>,
 }
 
 impl StreamSender {
     fn send(&mut self, message: impl for<'a> FnOnce(Env<'a>) -> Term<'a>) {
-        let task = self.task.lock().unwrap_or_else(|e| e.into_inner());
+        let task = self.control.task.lock().unwrap_or_else(|e| e.into_inner());
         if task.is_aborted() {
             return;
         }
@@ -379,27 +382,29 @@ fn nif_open_stream<'a>(
     let caller = env.pid();
     let token_env = OwnedEnv::new();
     let token = token_env.save(token);
-    let saved_body = body.map(|b| token_env.save(b));
+    // The first message clears this env, so the task doesn't hold the request
+    // body for as long as the response streams.
+    let message_env = OwnedEnv::new();
+    let saved_body = body.map(|b| message_env.save(b));
     let (abort_handle, abort_registration) = AbortHandle::new_pair();
-    let demand = Arc::new(Notify::new());
-    let task = Arc::new(Mutex::new(abort_handle));
-    let stream = ResourceArc::new(StreamResource {
-        demand: demand.clone(),
-        task: task.clone(),
+    let control = Arc::new(StreamControl {
+        demand: Notify::new(),
+        task: Mutex::new(abort_handle),
     });
+    let stream = ResourceArc::new(StreamResource(control.clone()));
     env.monitor(&stream, &caller);
 
     let mut sender = StreamSender {
         caller,
         token_env,
         token,
-        message_env: OwnedEnv::new(),
-        task,
+        message_env,
+        control,
     };
     let task = async move {
         let result = AssertUnwindSafe(async {
-            let body = saved_body.map(|saved| copy_body(&sender.token_env, &saved));
-            stream_response(request, body, cookie_jar, pool, &demand, &mut sender).await
+            let body = saved_body.map(|saved| copy_body(&sender.message_env, &saved));
+            stream_response(request, body, cookie_jar, pool, &mut sender).await
         })
         .catch_unwind()
         .await
@@ -419,14 +424,14 @@ fn nif_open_stream<'a>(
 /// Asks for the next chunk of a streamed body.
 #[rustler::nif]
 fn nif_next_chunk(stream: ResourceArc<StreamResource>) -> Atom {
-    stream.demand.notify_one();
+    stream.0.demand.notify_one();
     ok()
 }
 
 /// Ends a stream. The caller gets no message of it after this returns.
 #[rustler::nif]
 fn nif_close_stream(stream: ResourceArc<StreamResource>) -> Atom {
-    stream.close();
+    stream.0.close();
     ok()
 }
 
@@ -478,8 +483,9 @@ struct ResponseBody {
 
 impl ResponseBody {
     /// Waits for data and appends it to `buffer`. Returns `false` at the end of
-    /// the body. The timeout starts here, so the time between two reads, in
-    /// which the consumer of a stream works, doesn't count.
+    /// the body, and `true` also for data that decodes to nothing yet. The
+    /// timeout starts here, so the time between two reads, in which the
+    /// consumer of a stream works, doesn't count.
     ///
     /// The buffer gets a copy, because a kept chunk would hold the whole read
     /// buffer it came in. A body in small pieces would take many times its size.
@@ -505,19 +511,25 @@ impl ResponseBody {
     }
 }
 
-/// Decodes every member of a gzip body.
+/// Decodes every member of a gzip body. An empty chunk stands for input without
+/// output, such as a gzip header, so that it restarts the receive timeout too.
 fn gunzip<R>(reader: R) -> impl Stream<Item = std::io::Result<Bytes>>
 where
     R: AsyncBufRead + Unpin,
 {
     let start = (GzipDecoder::new(reader), true);
     stream::try_unfold(start, |(mut decoder, first)| async move {
-        if first && decoder.get_mut().fill_buf().await?.is_empty() {
-            return Ok(None);
+        if first {
+            let has_body = !decoder.get_mut().fill_buf().await?.is_empty();
+            return Ok(has_body.then(|| (Bytes::new(), (decoder, false))));
         }
+        let mut chunk = BytesMut::with_capacity(CHUNK_SIZE);
         loop {
-            let mut chunk = BytesMut::with_capacity(CHUNK_SIZE);
-            if decoder.read_buf(&mut chunk).await? > 0 {
+            let Some(read) = decoder.read_buf(&mut chunk).now_or_never() else {
+                decoder.get_mut().fill_buf().await?;
+                return Ok(Some((Bytes::new(), (decoder, false))));
+            };
+            if read? > 0 {
                 return Ok(Some((chunk.freeze(), (decoder, false))));
             }
             // Like browsers, ignore bytes after a member that start no other one.
@@ -549,13 +561,12 @@ async fn stream_response(
     body: Option<Vec<u8>>,
     cookie_jar: Option<ResourceArc<CookieJarResource>>,
     pool: Option<ResourceArc<ClientResource>>,
-    demand: &Notify,
     sender: &mut StreamSender,
 ) -> Result<(), NativeError> {
     let (meta, mut body) = open_response(request, body, cookie_jar, pool).await?;
     sender.send(|env| (head(), meta).encode(env));
 
-    demand.notified().await;
+    sender.control.demand.notified().await;
     let mut more = Ok(true);
     while matches!(more, Ok(true)) {
         let mut chunk = Vec::new();
@@ -573,7 +584,7 @@ async fn stream_response(
                 (data(), chunk).encode(env)
             });
             drop(chunk);
-            demand.notified().await;
+            sender.control.demand.notified().await;
         }
     }
     more.map(drop)
@@ -693,7 +704,7 @@ async fn open_response(
     let gzip = response
         .headers()
         .get(CONTENT_ENCODING)
-        .is_some_and(|encoding| encoding == "gzip");
+        .is_some_and(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"gzip"));
     // Both describe the encoded body. wreq drops them for the encodings it decodes.
     let headers = response
         .headers()

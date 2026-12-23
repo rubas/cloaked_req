@@ -52,10 +52,6 @@ defmodule CloakedReq do
     both the request body (rejected before sending if larger) and the response
     body (truncated to an error once it exceeds the limit). The default doesn't
     apply to a response body that goes to `:into`
-  - `:into` - Req option: a 2-arity function, a collectable or `:self`, as with
-    Req's Finch adapter. The chunks are decompressed. The next chunk is read only
-    when the consumer is done with the last one, and that time doesn't count for
-    `:receive_timeout`. The README has the details.
   - `:pool` - `%CloakedReq.Pool{}` built with `CloakedReq.Pool.new/1`, routing
     the request through a dedicated, isolated client and connection pool. The
     pool's client governs the impersonation profile, TLS verification, and
@@ -63,6 +59,11 @@ defmodule CloakedReq do
     the `:connect_options` connect timeout are ignored (still validated if
     given). The `:connect_options` proxy, `:local_address`, headers, body,
     `:cookie_jar`, and `:receive_timeout` still apply per request.
+
+  Req's `:into` takes a 2-arity function, a collectable or `:self`, as with Req's
+  Finch adapter. It is a field of the request, not an option of `attach/2`, so pass
+  it to `Req.new/1` or to the call that sends the request. The README says how a
+  stream works.
 
   ## Examples
 

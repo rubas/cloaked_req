@@ -75,7 +75,8 @@ limit unless you set one.
 Req's `:receive_timeout` (default 15 s) starts with the request. Until the response headers arrive, it is one window
 that does not reset. DNS, connect, TLS, and the upload of the request body all count against it, so a large upload on a
 slow link needs a larger value. After the headers, it limits each wait for the next body chunk, so a body that keeps
-arriving has no total limit. The time in which you work on a chunk of a [stream](#response-streaming) doesn't count.
+arriving has no total limit. On a [stream](#response-streaming), each wait starts when the adapter asks for the next
+chunk.
 
 ### Exact header sets
 
@@ -153,9 +154,12 @@ Req.new(url: "https://example.com/archive.zip")
 |> Req.get!(into: File.stream!("archive.zip"))
 ```
 
-The adapter reads the next chunk only when you are done with the last one. So a slow consumer slows the server down, and
-the body doesn't pile up in memory. With `into: :self`, `Req.parse_message/2` asks for the next chunk. A process that
-matches the messages without it gets only the first one.
+A function or a collectable gets the next chunk only when it is done with the last one. Your own work never counts for
+`:receive_timeout`. With `into: :self`, the adapter reads one chunk ahead: `Req.parse_message/2` and `Enum` return a
+chunk and ask for the next one. So the stream also times out when the server sends nothing for that long while you work.
+A process that matches the messages without `Req.parse_message/2` gets only the first one.
+
+In each form, a slow consumer slows the server down, and the body doesn't pile up in memory.
 
 - The chunks are decompressed, also a gzip body with several members. Their size says nothing about how the server sent
   them.

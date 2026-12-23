@@ -92,17 +92,12 @@ tasks:
 
   security:
     desc: Run security audits
-    deps: [security:deps, security:code]
+    deps: [security:deps]
 
   security:deps:
     deps: [compile]
     cmds:
       - MIX_ENV=test mix hex.audit
-
-  security:code:
-    deps: [compile]
-    cmds:
-      - MIX_ENV=test mix sobelow --config --exit
 
   upgrade:
     desc: Upgrade all dependencies

@@ -1,11 +1,3 @@
----
-name: release
-description: |
-  Covers: Version bump workflow, GitHub tagging, release assets, checksum refresh, and Hex publishing.
-  Consult when: Cutting a new cloaked_req release, bumping @version, or recovering a failed release.
-  Not covered: Day-to-day development (see README.md), CI implementation details (see .github/workflows/*.yml).
----
-
 # Release
 
 `cloaked_req` releases have two parts:

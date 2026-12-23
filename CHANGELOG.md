@@ -6,6 +6,8 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ## [Unreleased]
 
+## [0.8.3] - 23.12.2026
+
 ### Changed
 
 - The NIF uses rustler 0.39, which catches a panic in a resource callback, so it can no longer crash the BEAM.

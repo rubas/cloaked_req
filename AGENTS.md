@@ -24,7 +24,7 @@ crate.
 - `Taskfile.yml` exports `CLOAKED_REQ_BUILD=true`, so every task builds the NIF from source. A bare `mix compile`
   downloads the precompiled NIF from the GitHub release and ignores your Rust changes.
 - `mix format` runs Styler, which rewrites code. Read its diff.
-- The crate sets `unsafe_code = "forbid"`.
+- The crate forbids unsafe code outside its tests. `src/enif_stubs.rs` needs it to link `cargo test` without a BEAM.
 - The package is LGPL-3.0-or-later. A new dependency must be compatible with it.
 
 ## Pitfalls

@@ -3,6 +3,8 @@ defmodule CloakedReq.Error do
   Represents explicit error information returned by `CloakedReq`.
   """
 
+  alias CloakedReq.AdapterError
+
   @enforce_keys [:type, :message]
   defstruct [:type, :message, details: %{}]
 
@@ -40,4 +42,22 @@ defmodule CloakedReq.Error do
   def format(%__MODULE__{type: type, message: message}) do
     "#{type}: #{message}"
   end
+
+  @doc """
+  Converts an error into the exception that the adapter returns.
+
+  A timeout, a refused connection, or a closed connection becomes `%Req.TransportError{}`, which Req's `:retry` step
+  retries. Every other error becomes `%CloakedReq.AdapterError{}`.
+  """
+  @spec to_exception(t()) :: Exception.t()
+  def to_exception(%__MODULE__{type: :transport_error, details: %{"kind" => kind}}) do
+    %Req.TransportError{reason: transport_reason(kind)}
+  end
+
+  def to_exception(%__MODULE__{} = error), do: AdapterError.exception(error)
+
+  @spec transport_reason(String.t()) :: :timeout | :econnrefused | :closed
+  defp transport_reason("timeout"), do: :timeout
+  defp transport_reason("econnrefused"), do: :econnrefused
+  defp transport_reason("closed"), do: :closed
 end

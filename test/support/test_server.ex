@@ -28,6 +28,19 @@ defmodule CloakedReq.TestServer do
     {"http://127.0.0.1:#{port}/", pid}
   end
 
+  @doc """
+  Calls `handler` with the socket for each request, each connection in its own process. The connection stays open for
+  another request when `handler` returns `:keep_alive`.
+  """
+  @spec serve((:gen_tcp.socket(), binary() -> term())) :: String.t()
+  def serve(handler) when is_function(handler, 2) do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+    spawn_link(fn -> accept(listen, handler) end)
+
+    "http://127.0.0.1:#{port}/"
+  end
+
   @spec get_request(pid(), timeout()) :: binary()
   def get_request(pid, timeout \\ 5_000) do
     receive do
@@ -61,6 +74,29 @@ defmodule CloakedReq.TestServer do
   end
 
   # --- Private helpers ---
+
+  defp accept(listen, handler) do
+    {:ok, socket} = :gen_tcp.accept(listen)
+
+    connection =
+      spawn_link(fn ->
+        receive do
+          :start -> serve_connection(socket, handler)
+        end
+      end)
+
+    :ok = :gen_tcp.controlling_process(socket, connection)
+    send(connection, :start)
+    accept(listen, handler)
+  end
+
+  defp serve_connection(socket, handler) do
+    if handler.(socket, read_request(socket)) == :keep_alive do
+      serve_connection(socket, handler)
+    else
+      :gen_tcp.close(socket)
+    end
+  end
 
   defp read_request(socket) do
     raw = read_until_headers_complete(socket, <<>>)

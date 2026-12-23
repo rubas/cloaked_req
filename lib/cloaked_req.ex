@@ -7,13 +7,13 @@ defmodule CloakedReq do
   - `run/1`: adapter entry point, called by Req
   """
 
-  alias CloakedReq.AdapterError
   alias CloakedReq.CookieJar
   alias CloakedReq.Error
   alias CloakedReq.Native
   alias CloakedReq.Pool
   alias CloakedReq.Request
   alias CloakedReq.Response
+  alias CloakedReq.ResponseStream
 
   @custom_req_options [
     :cookie_jar,
@@ -50,7 +50,8 @@ defmodule CloakedReq do
   - `:local_address` - outbound source IP as string, IPv4 tuple, or IPv6 tuple
   - `:max_body_size` - positive integer or `:unlimited` (default: 10 MB); caps
     both the request body (rejected before sending if larger) and the response
-    body (truncated to an error once it exceeds the limit)
+    body (truncated to an error once it exceeds the limit). The default doesn't
+    apply to a response body that goes to `:into`
   - `:pool` - `%CloakedReq.Pool{}` built with `CloakedReq.Pool.new/1`, routing
     the request through a dedicated, isolated client and connection pool. The
     pool's client governs the impersonation profile, TLS verification, and
@@ -58,6 +59,11 @@ defmodule CloakedReq do
     the `:connect_options` connect timeout are ignored (still validated if
     given). The `:connect_options` proxy, `:local_address`, headers, body,
     `:cookie_jar`, and `:receive_timeout` still apply per request.
+
+  Req's `:into` takes a 2-arity function, a collectable or `:self`, as with Req's
+  Finch adapter. It is a field of the request, not an option of `attach/2`, so pass
+  it to `Req.new/1` or to the call that sends the request. The README says how a
+  stream works.
 
   ## Examples
 
@@ -97,9 +103,13 @@ defmodule CloakedReq do
   `%Req.TransportError{}` with the reason `:timeout`, `:econnrefused`, or
   `:closed`, so Req's `:retry` step treats it like a Finch failure. Every other
   failure returns `%CloakedReq.AdapterError{}` and is not retried.
+
+  With `into: :self`, a failure after the response headers arrives as a message,
+  and `Req.parse_message/2` returns it as `{:error, exception}`.
   """
   @spec run(Req.Request.t()) :: {Req.Request.t(), Req.Response.t() | Exception.t()}
   def run(%Req.Request{} = request) do
+    request = ResponseStream.forget(request)
     jar = Req.Request.get_option(request, :cookie_jar, nil)
     pool = Req.Request.get_option(request, :pool, nil)
 
@@ -107,23 +117,25 @@ defmodule CloakedReq do
          :ok <- validate_pool(pool),
          jar_ref = if(jar, do: jar.ref),
          pool_ref = if(pool, do: pool.ref),
-         {:ok, {payload, body}} <- Request.to_native_payload(request),
-         {:ok, response_meta, response_body} <-
-           Native.perform_request(payload, body, jar_ref, pool_ref) do
-      {request, Response.from_native(response_meta, response_body)}
+         {:ok, {payload, body}} <- Request.to_native_payload(request) do
+      perform(request, payload, body, jar_ref, pool_ref)
     else
-      {:error, %Error{type: :transport_error, details: %{"kind" => kind}}} ->
-        {request, %Req.TransportError{reason: transport_reason(kind)}}
-
-      {:error, %Error{} = error} ->
-        {request, AdapterError.exception(error)}
+      {:error, %Error{} = error} -> {request, Error.to_exception(error)}
     end
   end
 
-  @spec transport_reason(String.t()) :: :timeout | :econnrefused | :closed
-  defp transport_reason("timeout"), do: :timeout
-  defp transport_reason("econnrefused"), do: :econnrefused
-  defp transport_reason("closed"), do: :closed
+  @spec perform(Req.Request.t(), map(), binary() | nil, reference() | nil, reference() | nil) ::
+          {Req.Request.t(), Req.Response.t() | Exception.t()}
+  defp perform(%Req.Request{into: nil} = request, payload, body, jar_ref, pool_ref) do
+    case Native.perform_request(payload, body, jar_ref, pool_ref) do
+      {:ok, response_meta, response_body} -> {request, Response.from_native(response_meta, response_body)}
+      {:error, error} -> {request, Error.to_exception(error)}
+    end
+  end
+
+  defp perform(request, payload, body, jar_ref, pool_ref) do
+    ResponseStream.run(request, payload, body, jar_ref, pool_ref)
+  end
 
   @spec validate_cookie_jar(nil | CookieJar.t()) :: :ok | {:error, Error.t()}
   defp validate_cookie_jar(nil), do: :ok

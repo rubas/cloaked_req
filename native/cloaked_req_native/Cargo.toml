@@ -15,7 +15,7 @@ futures-util = "0.3"
 lru = "0.19"
 rustler = { version = "0.39", default-features = false, features = ["derive", "serde"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 # TODO(revert: wreq uses a tower-http release with tower-rs/tower-http#738): with its gzip feature,
 # wreq drops every gzip member after the first one, so read_body_with_limit decodes gzip.

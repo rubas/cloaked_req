@@ -17,6 +17,8 @@ crate.
   connect-timeout defaults.
 - The native task replies on every path except an abort after the caller died, so `lib/cloaked_req/native.ex` waits for
   the reply with no timeout.
+- `lib/cloaked_req/response_stream.ex` holds the rules of `:into`. The native task of a stream sends one message for each
+  `next_chunk` and none after `close_stream`. The back-pressure and the clean mailbox depend on both.
 - `task checksum:download` writes `checksum-Elixir.CloakedReq.Native.exs`. Never edit it by hand.
 
 ## Rules

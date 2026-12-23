@@ -34,7 +34,10 @@ pub struct NativeRequest {
     pub emulation: Option<String>,
     pub default_headers: bool,
     pub insecure_skip_verify: bool,
+    /// Limits a body with status 200.
     pub max_body_size_bytes: Option<u64>,
+    /// Limits a body with any other status.
+    pub max_other_body_size_bytes: Option<u64>,
     pub local_address: Option<String>,
 }
 

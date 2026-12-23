@@ -6,6 +6,8 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ## [Unreleased]
 
+## [0.9.0] - 23.12.2026
+
 ### Added
 
 - Response streaming with Req's `:into` option: a 2-arity function, a collectable or `:self`, with the rules of Req's Finch adapter. Before, the adapter returned `invalid_request` for each of them. A slow consumer slows the server down, so the body doesn't pile up in memory. `:max_body_size` limits a stream only when you set it. The chunks are decompressed. The README has the details.
@@ -13,6 +15,8 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 ### Changed
 
 - A gzip body over HTTP/2 decodes about four times as fast. A local 200 MB body took 4.9 s and now takes 1.2 s.
+- For a `br`, `zstd` or `deflate` body, `:receive_timeout` now restarts with each decoded chunk. Before, it restarted with each network read.
+- The NIF now decodes a gzip body whose `Content-Encoding` isn't lowercase, such as `GZip`.
 
 ## [0.8.4] - 23.12.2026
 

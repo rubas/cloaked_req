@@ -50,7 +50,8 @@ defmodule CloakedReq.ResponseStream do
   def stream(%Req.Request{} = request, {payload, body, cookie_jar_ref, pool_ref}, acc, fun, state) do
     case open(payload, body, cookie_jar_ref, pool_ref) do
       {:ok, meta, stream, token} ->
-        response = meta |> Response.from_native(nil) |> put_request(request)
+        # As with Finch, the response gets its headers only with the event. Req's redirect step looks for a location.
+        response = %{meta | headers: []} |> Response.from_native(nil) |> put_request(request)
         emit(request.into, meta, {:ok, response, acc, state}, fun, stream, token)
 
       {:error, exception} ->
@@ -78,6 +79,10 @@ defmodule CloakedReq.ResponseStream do
         Native.close_stream(stream)
         stopped
     end
+  catch
+    kind, reason ->
+      Native.close_stream(stream)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp emit(_into, meta, result, fun, stream, token) do
@@ -100,7 +105,7 @@ defmodule CloakedReq.ResponseStream do
 
   defp emit_head(meta, {:ok, response, acc, state}, fun) do
     with {:ok, response, acc, state} <- fun.({:status, meta.status}, response, acc, state) do
-      fun.({:headers, meta.headers}, response, acc, state)
+      fun.({:headers, meta.headers}, %{response | headers: Response.from_native(meta, nil).headers}, acc, state)
     end
   end
 

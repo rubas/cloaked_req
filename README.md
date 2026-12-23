@@ -69,8 +69,8 @@ request =
 | `:pool`                 | `Pool.t()`                  | `nil`   | Dedicated client with its own connection pool |
 
 `:max_body_size` applies in both directions. The adapter rejects a larger request body before it sends it, and returns an
-error when a response body grows past the limit. It counts decompressed bytes. A [stream](#response-streaming) has no
-limit unless you set one.
+error when a response body grows past the limit. It counts decompressed bytes. A body that goes
+to [`:into`](#response-streaming) has no limit unless you set one.
 
 Req's `:receive_timeout` (default 15 s) starts with the request. Until the response headers arrive, it is one window
 that does not reset. DNS, connect, TLS, and the upload of the request body all count against it, so a large upload on a
@@ -159,15 +159,14 @@ A function or a collectable gets the next chunk only when it is done with the la
 chunk and ask for the next one. So the stream also times out when the server sends nothing for that long while you work.
 A process that matches the messages without `Req.parse_message/2` gets only the first one.
 
-With Req 0.8, `Req.stream/4` passes each decoded chunk to a function. Unlike `:into`, it keeps the default limit of
-10 MB, so pass `max_body_size: :unlimited` for a larger body.
-
 In each form, a slow consumer slows the server down, and the body doesn't pile up in memory.
 
 - The chunks are decompressed, also a gzip body with several members. Their size says nothing about how the server sent
   them.
 - `:max_body_size` limits a stream only when you set it. A body that a collectable doesn't get, because its status isn't
   200, keeps the default of 10 MB.
+- With Req 0.8, `Req.stream/4` passes each decoded chunk to a function. Unlike `:into`, it keeps the default limit of
+  10 MB, so pass `max_body_size: :unlimited` for a larger body.
 - The cookie jar stores the cookies of a response when its headers arrive, so also when you stop early.
 - The connection goes back to the pool at the end of the body. When you stop early, an HTTP/1.1 connection closes. An
   HTTP/2 connection stays open.

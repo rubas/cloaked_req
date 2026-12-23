@@ -491,41 +491,46 @@ defmodule CloakedReq.StreamingTest do
       refute_stream_message()
     end
 
-    test "a function that stops at any event ends the download" do
-      for event <- [:status, :headers, :data], tag <- [:halt, {:error, %RuntimeError{}}], into <- [nil, :self] do
-        req = %{new(serve_endless()) | into: into}
+    # Req reads the body of `into: :self` itself, so the function gets no chunk of it.
+    for into <- [nil, :self], event <- [:status, :headers, :data], {into, event} != {:self, :data} do
+      test "a function that stops or raises at the #{event} of into: #{inspect(into)} ends the download" do
+        req = %{new(serve_endless()) | into: unquote(into)}
 
-        stop = fn {name, _value}, resp, acc, state ->
-          {if(name == event, do: tag, else: :ok), resp, [name | acc], state}
-        end
+        for tag <- [:halt, {:error, %RuntimeError{}}] do
+          stop = fn {name, _value}, resp, acc, state ->
+            {if(name == unquote(event), do: tag, else: :ok), resp, [name | acc], state}
+          end
 
-        # Req reads the body of `into: :self` itself, so the function gets no chunk of it.
-        if {into, event} != {:self, :data} do
-          assert run_without_gc(fn ->
-                   assert {^tag, %Req.Response{}, [^event | _earlier], :state} =
-                            CloakedReq.stream(req, [], stop, :state)
+          run_without_gc(fn ->
+            assert {^tag, %Req.Response{}, [unquote(event) | _earlier], :state} =
+                     CloakedReq.stream(req, [], stop, :state)
 
-                   refute_stream_message()
-                 end) == :ok
+            refute_stream_message()
+          end)
 
           assert_receive {:closed, _sent}, 5_000
         end
+
+        raise_at_event = fn {name, _value}, resp, acc, state ->
+          if name == unquote(event), do: raise("boom"), else: {:ok, resp, acc, state}
+        end
+
+        run_without_gc(fn ->
+          assert_raise RuntimeError, "boom", fn -> CloakedReq.stream(req, nil, raise_at_event, nil) end
+          refute_stream_message()
+        end)
+
+        assert_receive {:closed, _sent}, 5_000
       end
     end
 
-    test "an exception in the function closes the connection" do
-      req = new(serve_endless())
+    test "the response has no headers before their event, as with Finch" do
+      # Req's redirect step takes a response with a location that stops at its status for a redirect.
+      req = new(serve_chunks([], status: 307, headers: ["location: /\r\n"]))
+      stop = fn {:status, 307}, resp, acc, state -> {:halt, resp, acc, state} end
 
-      raise_on_data = fn {name, _value}, resp, acc, state ->
-        if name == :data, do: raise("boom"), else: {:ok, resp, acc, state}
-      end
-
-      assert run_without_gc(fn ->
-               assert_raise RuntimeError, "boom", fn -> CloakedReq.stream(req, nil, raise_on_data, nil) end
-               refute_stream_message()
-             end) == :ok
-
-      assert_receive {:closed, _sent}, 5_000
+      assert {:halt, %Req.Response{status: 307} = resp, nil, nil} = CloakedReq.stream(req, nil, stop, nil)
+      assert Req.Response.get_header(resp, "location") == []
     end
 
     test "returns the response of into: :self after the headers" do

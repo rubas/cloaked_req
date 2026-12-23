@@ -12,7 +12,7 @@ defmodule CloakedReq.Response do
   Expects atom-keyed `:status` and `:headers` in the metadata map (produced by
   Rustler's NifMap). Headers arrive as `{name, value}` tuples directly from Rust.
   """
-  @spec from_native(%{status: pos_integer(), headers: [{String.t(), String.t()}]}, binary()) :: ReqResponse.t()
+  @spec from_native(%{status: pos_integer(), headers: [{String.t(), String.t()}]}, binary() | nil) :: ReqResponse.t()
   def from_native(%{status: status, headers: headers}, body) do
     ReqResponse.new(status: status, headers: headers, body: body)
   end

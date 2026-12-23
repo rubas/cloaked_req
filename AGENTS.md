@@ -19,6 +19,9 @@ crate.
   the reply with no timeout.
 - `lib/cloaked_req/response_stream.ex` holds the rules of `:into`. The native task of a stream sends one message for each
   `next_chunk` and none after `close_stream`. The back-pressure and the clean mailbox depend on both.
+- Req 0.7 calls `CloakedReq.run/1` and Req 0.8 calls `CloakedReq.stream/4`. The lock file holds 0.7, so CI tests
+  `stream/4` only through direct calls. On Req 0.8, four older tests of `into` fail, and they fail with Req's own Finch
+  adapter too: a digest challenge, a step that repeats the request, a collector that raises, and `http_errors: :raise`.
 - `task checksum:download` writes `checksum-Elixir.CloakedReq.Native.exs`. Never edit it by hand.
 
 ## Rules

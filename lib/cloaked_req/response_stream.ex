@@ -31,32 +31,114 @@ defmodule CloakedReq.ResponseStream do
   @spec run(Req.Request.t(), map(), binary() | nil, reference() | nil, reference() | nil) ::
           {Req.Request.t(), Req.Response.t() | Exception.t()}
   def run(%Req.Request{} = request, payload, body, cookie_jar_ref, pool_ref) do
+    case open(payload, body, cookie_jar_ref, pool_ref) do
+      {:ok, meta, stream, token} -> into(request.into, request, Response.from_native(meta, ""), stream, token)
+      {:error, exception} -> {request, exception}
+    end
+  end
+
+  @doc """
+  Runs the request for the adapter contract of Req 0.8. Req collects the body itself, so only `into: :self` matters here.
+  """
+  @spec stream(
+          Req.Request.t(),
+          {map(), binary() | nil, reference() | nil, reference() | nil},
+          term(),
+          (tuple(), Req.Response.t(), term(), term() -> tuple()),
+          term()
+        ) :: {:ok | :halt | {:error, Exception.t()}, Req.Response.t(), term(), term()}
+  def stream(%Req.Request{} = request, {payload, body, cookie_jar_ref, pool_ref}, acc, fun, state) do
+    case open(payload, body, cookie_jar_ref, pool_ref) do
+      {:ok, meta, stream, token} ->
+        # As with Finch, the response gets its headers only with the event. Req's redirect step looks for a location.
+        response = %{meta | headers: []} |> Response.from_native(nil) |> put_request(request)
+        emit(request.into, meta, {:ok, response, acc, state}, fun, stream, token)
+
+      {:error, exception} ->
+        failed(request, exception, acc, state)
+    end
+  end
+
+  @doc """
+  The result of `stream/5` for a request without a response.
+  """
+  @spec failed(Req.Request.t(), Exception.t(), term(), term()) :: {{:error, Exception.t()}, struct(), term(), term()}
+  def failed(request, exception, acc, state) do
+    {{:error, exception}, put_request(Req.Response.new(status: nil, body: nil), request), acc, state}
+  end
+
+  # The struct of Req 0.7 has no `:request` field.
+  defp put_request(response, request), do: Map.put(response, :request, request)
+
+  defp emit(:self, meta, result, fun, stream, token) do
+    case emit_head(meta, result, fun) do
+      {:ok, response, acc, state} ->
+        {:ok, %{response | body: async(stream, token)}, acc, state}
+
+      stopped ->
+        Native.close_stream(stream)
+        stopped
+    end
+  catch
+    kind, reason ->
+      Native.close_stream(stream)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp emit(_into, meta, result, fun, stream, token) do
+    with {:ok, _response, _acc, _state} = result <- emit_head(meta, result, fun) do
+      push = fn event, {:ok, response, acc, state} ->
+        case fun.(event, response, acc, state) do
+          {:ok, _response, _acc, _state} = result -> {:cont, result}
+          stopped -> {:halt, stopped}
+        end
+      end
+
+      case reduce(stream, token, result, push) do
+        {:ok, result} -> result
+        {:error, exception, {:ok, response, acc, state}} -> {{:error, exception}, response, acc, state}
+      end
+    end
+  after
+    Native.close_stream(stream)
+  end
+
+  defp emit_head(meta, {:ok, response, acc, state}, fun) do
+    with {:ok, response, acc, state} <- fun.({:status, meta.status}, response, acc, state) do
+      fun.({:headers, meta.headers}, %{response | headers: Response.from_native(meta, nil).headers}, acc, state)
+    end
+  end
+
+  defp open(payload, body, cookie_jar_ref, pool_ref) do
     token = make_ref()
 
     case Native.open_stream(payload, body, token, cookie_jar_ref, pool_ref) do
       {:ok, stream} ->
         receive do
-          {^token, {:head, meta}} -> into(request.into, request, Response.from_native(meta, ""), stream, token)
-          {^token, {:error, native_error}} -> {request, to_exception(native_error)}
+          {^token, {:head, meta}} -> {:ok, meta, stream, token}
+          {^token, {:error, native_error}} -> {:error, to_exception(native_error)}
         end
 
       {:error, error} ->
-        {request, Error.to_exception(error)}
+        {:error, Error.to_exception(error)}
     end
   end
 
   defp to_exception(native_error), do: native_error |> Native.to_error() |> Error.to_exception()
 
-  defp into(:self, request, response, stream, token) do
+  defp async(stream, token) do
     Native.next_chunk(stream)
 
-    async = %Async{
+    %Async{
       pid: self(),
       ref: token,
       stream_fun: &parse_message(stream, &1, &2),
       cancel_fun: &cancel(stream, &1)
     }
+  end
 
+  defp into(:self, request, response, stream, token) do
+    async = async(stream, token)
     {request |> Req.Request.put_private(@open_stream, async) |> cancel_dropped(), %{response | body: async}}
   end
 

@@ -94,6 +94,8 @@ jobs:
     if: needs.detect.outputs.should_release == 'true'
     name: NIF ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    # Empty for macOS, which runs without a container.
+    container: ${{ matrix.container }}
     permissions:
       contents: read # check out the repository
     concurrency:
@@ -103,11 +105,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux builds in Ubuntu 22.04 to hold the glibc floor of the README.
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
+            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
             lib_ext: so
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
+            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
             lib_ext: so
           - target: aarch64-apple-darwin
             runner: macos-15
@@ -119,18 +124,19 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', needs.detect.outputs.tag) || github.sha }}
           persist-credentials: false
 
+      # --- Linux dependencies ---
+
+      # The bare image has neither a compiler nor the curl that the toolchain step needs.
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y ca-certificates curl git build-essential cmake perl libclang-dev
+
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable # zizmor: ignore[superfluous-actions] toolchain action provides target/component management not in the runner image
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-
-      # --- Linux dependencies ---
-
-      - name: Install Linux build deps
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake perl libclang-dev
 
       # --- Build ---
 
@@ -180,7 +186,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           # README promises glibc 2.34 (RHEL 9, Amazon Linux 2023). This check holds that floor, not
-          # the runner image: Ubuntu 22.04 ships glibc 2.35. Fail on any newer version the NIF requires.
+          # the build container: Ubuntu 22.04 ships glibc 2.35. Fail on any newer version the NIF requires.
           VERSIONS="$(objdump -p "native/cloaked_req_native/target/${TARGET}/release/libcloaked_req_native.so")"
           if grep -E 'GLIBC_2\.(3[5-9]|[4-9][0-9])|GLIBC_ABI_DT_RELR' <<< "$VERSIONS"; then
             echo "The NIF needs a glibc newer than 2.34" >&2
@@ -274,6 +280,8 @@ jobs:
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4 # zizmor: ignore[superfluous-actions] action handles release asset upload and notes generation beyond a plain gh release call
         with:
           tag_name: ${{ needs.detect.outputs.tag }}
+          # a changed tarball breaks the published Hex checksum file
+          overwrite_files: false
           files: |
             artifacts/*.tar.gz
             artifacts/SHA256SUMS

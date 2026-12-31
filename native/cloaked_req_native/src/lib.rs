@@ -693,22 +693,32 @@ async fn open_response(
         builder = builder.body(body);
     }
 
+    let built = builder.build().map_err(|reason| {
+        NativeError::new(
+            "invalid_request",
+            "invalid request",
+            json!({"reason": reason.to_string()}),
+        )
+    })?;
+
+    // wreq hands a URL that http::Uri rejects to the parser of browsers, which
+    // can read another host from it than the one that the caller checked.
+    let client_host = built.uri().host().unwrap_or_default();
+    let client_host = client_host.trim_matches(['[', ']']);
+    if !is_same_host(&request.host, client_host) {
+        return Err(NativeError::new(
+            "invalid_request",
+            "the HTTP client reads another host from the url",
+            json!({"url_host": request.host, "client_host": client_host}),
+        ));
+    }
+
     // Req's :receive_timeout. README.md states what it bounds.
     let receive_timeout = Duration::from_millis(request.receive_timeout_ms);
-    let response = timeout(receive_timeout, builder.send())
+    let response = timeout(receive_timeout, client.execute(built))
         .await
         .map_err(|_| timeout_error("request execution failed"))?
-        .map_err(|reason| {
-            if reason.is_builder() {
-                NativeError::new(
-                    "invalid_request",
-                    "invalid request",
-                    json!({"reason": reason.to_string()}),
-                )
-            } else {
-                transport_error("request execution failed", &reason)
-            }
-        })?;
+        .map_err(|reason| transport_error("request execution failed", &reason))?;
 
     let status = response.status().as_u16();
     let limit = if status == 200 {
@@ -740,6 +750,22 @@ async fn open_response(
         size: 0,
     };
     Ok((NativeResponseMeta { status, headers }, body))
+}
+
+/// True when the host of the caller's URL and the host that wreq reads from it
+/// name the same server. wreq writes a label with other letters than ASCII, also
+/// a percent-encoded one, in Punycode. A label that turns into other ASCII, such
+/// as fullwidth digits, was another host for the caller. A backslash ends the
+/// host for wreq only.
+fn is_same_host(url_host: &str, client_host: &str) -> bool {
+    url_host.split('.').count() == client_host.split('.').count()
+        && url_host
+            .split('.')
+            .zip(client_host.split('.'))
+            .all(|(url, client)| {
+                url.eq_ignore_ascii_case(client)
+                    || (client.starts_with("xn--") && !url.contains('\\'))
+            })
 }
 
 #[cfg(test)]
@@ -882,7 +908,8 @@ mod tests {
     fn base_request() -> NativeRequest {
         NativeRequest {
             method: "GET".to_string(),
-            url: "http://example.com".to_string(),
+            url: "http://127.0.0.1".to_string(),
+            host: "127.0.0.1".to_string(),
             headers: vec![],
             header_order: None,
             receive_timeout_ms: 5_000,
@@ -894,6 +921,32 @@ mod tests {
             max_body_size_bytes: None,
             max_other_body_size_bytes: None,
             local_address: None,
+        }
+    }
+
+    #[test]
+    fn tells_a_respelled_host_from_another_one() {
+        for (url_host, client_host) in [
+            ("example.com", "example.com"),
+            ("Example.COM", "example.com"),
+            ("bücher.example", "xn--bcher-kva.example"),
+            ("b%C3%BCcher.example", "xn--bcher-kva.example"),
+            ("::1", "::1"),
+        ] {
+            assert!(is_same_host(url_host, client_host), "{url_host}");
+        }
+
+        for (url_host, client_host) in [
+            ("127.0.0.1\\.shop.example", "127.0.0.1"),
+            ("127.0.0.1\\", "127.0.0.1"),
+            ("shop.xn--p1ai\\example", "shop.xn--p1ai"),
+            ("%3127.0.0.1", "127.0.0.1"),
+            ("１２７.0.0.1", "127.0.0.1"),
+            ("127。0。0。1", "127.0.0.1"),
+            ("ｌocalhost", "localhost"),
+            ("", "example.com"),
+        ] {
+            assert!(!is_same_host(url_host, client_host), "{url_host}");
         }
     }
 
@@ -1160,6 +1213,7 @@ mod tests {
         let request = NativeRequest {
             method: "GET".to_string(),
             url: "https://thumbprint.me/api/v1/probe".to_string(),
+            host: "thumbprint.me".to_string(),
             headers: vec![],
             header_order: None,
             receive_timeout_ms: 20_000,

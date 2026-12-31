@@ -269,6 +269,61 @@ defmodule CloakedReq.E2ETest do
     assert resp.body == "arrived"
   end
 
+  # wreq reads each of these as 127.0.0.1, and URI reads another host.
+  for {name, host} <- [
+        {"fullwidth digits", "１２７.0.0.1"},
+        {"ideographic full stops", "127。0。0。1"},
+        {"a percent-encoded digit", "%3127.0.0.1"},
+        {"a soft hyphen", "1\u00AD27.0.0.1"}
+      ] do
+    test "a host with #{name} never reaches the server that wreq reads from it" do
+      {url, server} = TestServer.start(response: TestServer.build_response(200, [], "ok"))
+      url = String.replace(url, "127.0.0.1", unquote(host))
+
+      req = [url: url, retry: false] |> Req.new() |> CloakedReq.attach()
+
+      assert {:error, %AdapterError{error: %Error{type: :invalid_request} = error}} = Req.request(req)
+      assert error.details == %{"url_host" => URI.parse(url).host, "client_host" => "127.0.0.1"}
+
+      refute_received {:test_server_request, ^server, _request}
+      Process.unlink(server)
+      Process.exit(server, :kill)
+    end
+  end
+
+  test "a backslash does not end the host" do
+    # Nothing listens on port 9 of 127.0.0.1.
+    req = [url: "http://127.0.0.1\\.shop.example:9/x", retry: false] |> Req.new() |> CloakedReq.attach()
+
+    assert {:error, %AdapterError{error: %Error{type: :invalid_request} = error}} = Req.request(req)
+    assert error.details == %{"url_host" => "127.0.0.1\\.shop.example", "client_host" => "127.0.0.1"}
+  end
+
+  test "an international host goes out in Punycode" do
+    for url <- ["http://Bücher.invalid/", URI.encode("http://bücher.invalid/")] do
+      {proxy_url, proxy_server} = TestServer.start(response: TestServer.build_response(200, [], "ok"))
+      proxy = URI.parse(proxy_url)
+
+      req =
+        [url: url, retry: false, connect_options: [proxy: {:http, proxy.host, proxy.port, []}]]
+        |> Req.new()
+        |> CloakedReq.attach()
+
+      assert {:ok, %Req.Response{status: 200}} = Req.request(req)
+      assert TestServer.get_request(proxy_server) =~ ~r/^GET http:\/\/xn--bcher-kva\.invalid\/ HTTP\/1\.1/
+    end
+  end
+
+  test "upper-case hosts and paths with a space reach the server" do
+    {url, server} = TestServer.start(response: TestServer.build_response(200, [], "ok"))
+    url = String.replace(url, "127.0.0.1", "LOCALHOST") <> "a b"
+
+    req = [url: url, retry: false] |> Req.new() |> CloakedReq.attach()
+
+    assert {:ok, %Req.Response{status: 200}} = Req.request(req)
+    assert TestServer.get_request(server) =~ ~r/^GET \/a%20b HTTP\/1\.1/
+  end
+
   test "local_address option binds to specified source IP" do
     response = TestServer.build_response(200, [{"content-type", "text/plain"}], "bound")
     {url, server} = TestServer.start(response: response)

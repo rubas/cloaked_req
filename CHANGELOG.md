@@ -6,6 +6,10 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ## [Unreleased]
 
+### Security
+
+- A request now reaches the host that `URI.parse/1` reads from its URL or none at all. Before, the NIF could read another host from an invalid URL, for example one with a backslash in the host. A check of `request.url.host` then didn't cover the server that got the request. The adapter now returns `invalid_request` when the two hosts differ. International hosts such as `bücher.example` still work.
+
 ## [0.9.1] - 23.12.2026
 
 ### Fixed

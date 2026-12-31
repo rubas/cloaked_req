@@ -299,17 +299,19 @@ defmodule CloakedReq.E2ETest do
     assert error.details == %{"url_host" => "127.0.0.1\\.shop.example", "client_host" => "127.0.0.1"}
   end
 
-  test "an international host goes out as punycode" do
-    {proxy_url, proxy_server} = TestServer.start(response: TestServer.build_response(200, [], "ok"))
-    proxy = URI.parse(proxy_url)
+  test "an international host goes out in Punycode" do
+    for url <- ["http://Bücher.invalid/", URI.encode("http://bücher.invalid/")] do
+      {proxy_url, proxy_server} = TestServer.start(response: TestServer.build_response(200, [], "ok"))
+      proxy = URI.parse(proxy_url)
 
-    req =
-      [url: "http://Bücher.invalid/", retry: false, connect_options: [proxy: {:http, proxy.host, proxy.port, []}]]
-      |> Req.new()
-      |> CloakedReq.attach()
+      req =
+        [url: url, retry: false, connect_options: [proxy: {:http, proxy.host, proxy.port, []}]]
+        |> Req.new()
+        |> CloakedReq.attach()
 
-    assert {:ok, %Req.Response{status: 200}} = Req.request(req)
-    assert TestServer.get_request(proxy_server) =~ ~r/^GET http:\/\/xn--bcher-kva\.invalid\/ HTTP\/1\.1/
+      assert {:ok, %Req.Response{status: 200}} = Req.request(req)
+      assert TestServer.get_request(proxy_server) =~ ~r/^GET http:\/\/xn--bcher-kva\.invalid\/ HTTP\/1\.1/
+    end
   end
 
   test "upper-case hosts and paths with a space reach the server" do

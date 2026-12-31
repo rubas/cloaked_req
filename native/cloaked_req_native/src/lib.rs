@@ -753,16 +753,18 @@ async fn open_response(
 }
 
 /// True when the host of the caller's URL and the host that wreq reads from it
-/// name the same server. wreq turns each label with other letters than ASCII
-/// into one that starts with `xn--`. A label that becomes plain ASCII, such as
-/// fullwidth digits, was another host for the caller.
+/// name the same server. wreq writes a label with other letters than ASCII, also
+/// a percent-encoded one, in Punycode. A label that turns into other ASCII, such
+/// as fullwidth digits, was another host for the caller. A backslash ends the
+/// host for wreq only.
 fn is_same_host(url_host: &str, client_host: &str) -> bool {
     url_host.split('.').count() == client_host.split('.').count()
         && url_host
             .split('.')
             .zip(client_host.split('.'))
             .all(|(url, client)| {
-                url.eq_ignore_ascii_case(client) || (!url.is_ascii() && client.starts_with("xn--"))
+                url.eq_ignore_ascii_case(client)
+                    || (client.starts_with("xn--") && !url.contains('\\'))
             })
 }
 
@@ -928,6 +930,7 @@ mod tests {
             ("example.com", "example.com"),
             ("Example.COM", "example.com"),
             ("bücher.example", "xn--bcher-kva.example"),
+            ("b%C3%BCcher.example", "xn--bcher-kva.example"),
             ("::1", "::1"),
         ] {
             assert!(is_same_host(url_host, client_host), "{url_host}");
@@ -936,6 +939,7 @@ mod tests {
         for (url_host, client_host) in [
             ("127.0.0.1\\.shop.example", "127.0.0.1"),
             ("127.0.0.1\\", "127.0.0.1"),
+            ("shop.xn--p1ai\\example", "shop.xn--p1ai"),
             ("%3127.0.0.1", "127.0.0.1"),
             ("１２７.0.0.1", "127.0.0.1"),
             ("127。0。0。1", "127.0.0.1"),

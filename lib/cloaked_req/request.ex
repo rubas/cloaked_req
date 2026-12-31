@@ -41,6 +41,7 @@ defmodule CloakedReq.Request do
           %{
             method: request.method |> to_string() |> String.upcase(),
             url: URI.to_string(request.url),
+            host: request.url.host,
             headers: Req.get_headers_list(request),
             receive_timeout_ms: receive_timeout,
             connect_timeout_ms: connect_options.timeout,

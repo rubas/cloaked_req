@@ -24,6 +24,8 @@ pub struct NativeProxyConfig {
 pub struct NativeRequest {
     pub method: String,
     pub url: String,
+    /// The host of `url` as Elixir reads it, without the brackets of an IPv6 address.
+    pub host: String,
     pub headers: Vec<(String, RawHeaderBytes)>,
     /// Wire order of header names. Req keeps headers in a map, so the order
     /// the caller wants has to travel separately.
